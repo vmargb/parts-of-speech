@@ -56,6 +56,42 @@ If compiling from source, install Rust with your package-manager or from [rustup
 
 ---
 
+## Script / Teleprompter
+
+Paste your written script and read it right next to the recorder so that you don't have to keep jumping between applications. The script is autosaved and restored (including where you were up to).
+
+**Writing a script** (plain text, with a little markdown):
+
+| Syntax | Meaning |
+| --- | --- |
+| blank line | splits paragraphs. **One paragraph = one take** |
+| `# Chapter 1` | section marker: shown, not read, skipped by auto-advance |
+| `> smile, slower` | note to self: shown dim and italic, not read |
+| `**word**` | emphasis (tinted) |
+| `<!-- ... -->` | hidden comment |
+
+You can also drop a `.txt` / `.md` file onto the window, or use **OPEN FILE…** in the editor.
+
+**How it scrolls.** Text glides past a fixed reading line at your chosen **WPM** (default 150). Words you have already spoken dim, and the current word is highlighted.
+
+- **ON REC** (default): scrolls only while a take is recording. It stays still during the pre-roll cue, and pauses when you stop.
+- **MANUAL**: never moves by itself. Use the arrows, click a paragraph, or scroll the mouse wheel.
+- **FREE-RUN**: scrolls continuously, for rehearsing.
+
+**It follows your takes.** A new take always starts at the top of the current paragraph. **CONFIRM** moves on to the next paragraph, and **REJECT** / **TRY AGAIN** snap the script back to the start of the one you just flubbed, so a retake is a single keypress. Optionally (Settings -> Script) confirmed segments can be named after the line they read, so a 200-segment project is navigable by name. Both behaviours can be turned off in Settings.
+
+| Key | Action |
+| --- | --- |
+| `Tab` | show / hide the script panel |
+| `Up` / `Down` | previous / next paragraph (`PgUp` / `PgDn` = 3) |
+| `[` / `]` | slower / faster (10 WPM) |
+| `A` | auto-scroll on / off (run / pause in FREE-RUN) |
+| `E` | edit the script (`Esc` to finish) |
+
+The script is stored next to your settings as `script.md`.
+
+---
+
 ## What about `noise-reduction`, `noise-gate`, `eq` etc.?
 Parts of Speech is not intended to replace existing audio editors. Instead,
 it is a **workflow** tool that lets you get the audio *right*, before
