@@ -49,6 +49,17 @@ impl eframe::App for RecorderApp {
         // This must happen before any lock is taken this frame.
         self.frame_time = ctx.input(|i| i.time);
 
+        // window close button / Alt+F4 / Cmd+Q, ask first if work would be lost
+        let close_requested = ctx.input(|i| i.viewport().close_requested());
+        if close_requested && !self.allow_close {
+            if self.close_needs_confirm() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.show_close_confirm = true;
+            } else {
+                self.flush_script_to_project(); // nothing to ask, but don't lose script edits
+            }
+        }
+
         {
             let rec = self.recorder.lock().unwrap_or_else(|e| e.into_inner());
             let is_playing_now = rec.playback_state == PlaybackState::Playing;
@@ -92,6 +103,8 @@ impl eframe::App for RecorderApp {
         // Uses try_lock internally safe to call here with no locks held.
         self.update_waveform_caches();
         self.handle_keyboard(ctx);
+        self.script_tick(ctx);
+        self.draw_script_panel(ctx); // SidePanel: must be added before the CentralPanel
 
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(self.palette.bg))
@@ -122,6 +135,9 @@ impl eframe::App for RecorderApp {
                 }
                 if self.show_settings {
                     self.draw_settings_overlay(ctx);
+                }
+                if self.show_close_confirm {
+                    self.draw_close_confirm(ctx);
                 }
             });
     }
@@ -289,6 +305,17 @@ impl RecorderApp {
                 );
                 if mode_resp.clicked() {
                     self.minimal_mode = !self.minimal_mode;
+                }
+
+                // script / teleprompter toggle (Tab)
+                ui.add_space(10.0);
+                let (sc_r, sc_resp) = ui.allocate_exact_size(Vec2::new(52.0, 16.0), Sense::click());
+                let sc_col = if self.settings.script_open { amber }
+                    else if sc_resp.hovered() { dim } else { ghost_inactive(self.palette.bg, 38) };
+                ui.painter().text(sc_r.center(), egui::Align2::CENTER_CENTER,
+                    "▤ script", FontId::monospace(9.0), sc_col);
+                if sc_resp.clicked() {
+                    self.settings.script_open = !self.settings.script_open;
                 }
 
                 // status badge
@@ -1444,6 +1471,12 @@ impl RecorderApp {
                         ("P",                     "Play last segment / listen",  p.play),
                         ("Ctrl-Z",                "Undo",                        p.muted),
                         ("Ctrl-Shift-Z / Ctrl-Y", "Redo",                        p.muted),
+                        ("Tab",                   "Show / hide script panel",    p.amber),
+                        ("Up / Down",             "Script: prev / next paragraph", p.amber),
+                        ("PgUp / PgDn",           "Script: back / forward 3",    p.amber),
+                        ("[  ]",                  "Script: slower / faster",     p.amber),
+                        ("A",                     "Script: auto-scroll on/off",  p.amber),
+                        ("E",                     "Script: edit (Esc to finish)", p.amber),
                         ("?",                     "Toggle keybindings panel",    p.mono),
                         ("Esc",                   "Close any open panel",        p.dim),
                         ("click segment row",     "Expand / collapse panel",     p.blue),
@@ -1516,6 +1549,10 @@ impl RecorderApp {
                     ui.add(egui::Separator::default());
                     ui.add_space(10.0);
 
+                    egui::ScrollArea::vertical()
+                        .max_height(card_h - 110.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
                     // ── section: THEME ─────────────────────────────────────────
                     ui.label(RichText::new("THEME")
                         .font(FontId::monospace(9.0)).color(p.dim).strong());
@@ -1666,6 +1703,38 @@ impl RecorderApp {
                     ui.add(egui::Separator::default());
                     ui.add_space(10.0);
 
+                    // -- section: SCRIPT ----------------------------------------
+                    ui.label(RichText::new("SCRIPT")
+                        .font(FontId::monospace(9.0)).color(p.dim).strong());
+                    ui.add_space(8.0);
+
+                    ui.horizontal(|ui| {
+                        let on = self.settings.script_auto_advance;
+                        if settings_checkbox(ui, p, on) {
+                            self.settings.script_auto_advance = !on;
+                        }
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("Follow takes (confirm = next paragraph)")
+                            .font(FontId::monospace(9.5)).color(p.text));
+                    });
+                    ui.label(RichText::new(
+                        "  reject / try again jumps back to the start of the paragraph")
+                        .font(FontId::monospace(8.0)).color(p.dim));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        let on = self.settings.script_auto_label;
+                        if settings_checkbox(ui, p, on) {
+                            self.settings.script_auto_label = !on;
+                        }
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("Name confirmed segments after the script line")
+                            .font(FontId::monospace(9.5)).color(p.text));
+                    });
+
+                    ui.add_space(14.0);
+                    ui.add(egui::Separator::default());
+                    ui.add_space(10.0);
+
                     // -- section: PATHS -----------------------------------------
                     ui.label(RichText::new("PATHS")
                         .font(FontId::monospace(9.0)).color(p.dim).strong());
@@ -1727,7 +1796,9 @@ impl RecorderApp {
                         }
                     });
 
-                    ui.add_space(16.0);
+                    }); // end settings ScrollArea
+
+                    ui.add_space(10.0);
                     ui.add(egui::Separator::default());
                     ui.add_space(6.0);
                     ui.label(RichText::new("press Esc or click outside to close")
@@ -1739,6 +1810,7 @@ impl RecorderApp {
 
     // -- keyboard shortcuts ----------------------------------------------------
     fn handle_keyboard(&mut self, ctx: &egui::Context) {
+        if self.show_close_confirm { return; } // the quit dialog owns the keyboard
         // extract all recorder state BEFORE entering ctx.input().
         //
         // DEADLOCK FIX - ctx.input() acquires egui's internal read-lock
@@ -1757,6 +1829,13 @@ impl RecorderApp {
 
         // typing a segment label: letters must not fire R / S / C / P ... shortcuts
         if self.rename_idx.is_some() && ctx.wants_keyboard_input() { return; }
+        // typing in the script editor: same rule
+        if self.script.borrow().editing && ctx.wants_keyboard_input() { return; }
+
+        // script hotkeys: Tab, arrows, [ ], A, E
+        if !self.show_settings && !self.show_keybindings {
+            self.handle_script_keys(ctx);
+        }
 
         ctx.input(|i| {
             // no recorder access inside this closure no deadlock possible.
@@ -2040,5 +2119,124 @@ impl RecorderApp {
                 if cr.clicked() { self.handle_command(Command::Approve); }
             }
         });
+    }
+}
+
+// -- closing the window with unsaved work -------------------------------------------
+impl RecorderApp {
+    // true when closing would lose something: a project that was never saved but has
+    // segments or a script, or a take that is still waiting for review
+    fn close_needs_confirm(&self) -> bool {
+        let script_written = !self.script.borrow().text.trim().is_empty();
+        let rec = self.recorder.lock().unwrap_or_else(|e| e.into_inner());
+        let unsaved_project = rec.save_path.is_none()
+            && (rec.get_segment_count() > 0 || script_written);
+        let take_in_flight = rec.current.is_some() || !matches!(rec.state, AppState::Idle);
+        unsaved_project || take_in_flight
+    }
+
+    // an already-saved project only needs its last script edits written out
+    fn flush_script_to_project(&mut self) {
+        let mut sc = self.script.borrow_mut();
+        if !sc.dirty { return; }
+        let mut rec = self.recorder.lock().unwrap_or_else(|e| e.into_inner());
+        rec.script = sc.text.clone();
+        sc.synced_rev = sc.revision;
+        rec.save_to_disk(); // no-op for a project without a save path
+        sc.dirty = false;
+    }
+
+    fn quit_now(&mut self, ctx: &egui::Context) {
+        self.allow_close = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    fn draw_close_confirm(&mut self, ctx: &egui::Context) {
+        // what exactly would be lost, to say it plainly
+        let (segs, has_script, never_saved, take_pending) = {
+            let script_written = !self.script.borrow().text.trim().is_empty();
+            let rec = self.recorder.lock().unwrap_or_else(|e| e.into_inner());
+            (rec.get_segment_count(), script_written, rec.save_path.is_none(),
+             rec.current.is_some() || !matches!(rec.state, AppState::Idle))
+        };
+        let mut parts: Vec<String> = Vec::new();
+        if never_saved && segs > 0 {
+            parts.push(format!("{} recorded segment{}", segs, if segs == 1 { "" } else { "s" }));
+        }
+        if never_saved && has_script { parts.push("your script".to_string()); }
+        if take_pending { parts.push("the take in progress".to_string()); }
+        let what = match parts.len() {
+            0 => "your work".to_string(),
+            1 => parts[0].clone(),
+            n => format!("{} and {}", parts[..n - 1].join(", "), parts[n - 1]),
+        };
+        let can_save_first = never_saved && (segs > 0 || has_script);
+
+        let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let p = &self.palette;
+        let mut action: Option<u8> = None; // 0 cancel, 1 save as, 2 quit
+
+        egui::Area::new(egui::Id::new("close_confirm"))
+            .fixed_pos(Pos2::ZERO)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                let screen = ctx.screen_rect();
+                let (bg_rect, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter().rect_filled(bg_rect, Rounding::ZERO,
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 200));
+
+                let card = Rect::from_center_size(screen.center(),
+                    Vec2::new(440.0_f32.min(screen.width() - 32.0), 214.0));
+                ui.painter().rect(card, Rounding::same(12.0), p.surf2, Stroke::new(1.0_f32, p.bordbr));
+
+                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(card.shrink(24.0)), |ui| {
+                    ui.label(RichText::new("QUIT PARTS OF SPEECH?")
+                        .font(FontId::monospace(12.0)).color(p.text).strong());
+                    ui.add_space(12.0);
+                    ui.label(RichText::new(if never_saved {
+                        format!("This project hasn't been saved. Quitting now will lose {}.", what)
+                    } else {
+                        format!("Quitting now will lose {}.", what)
+                    }).font(FontId::proportional(14.0)).color(p.dim));
+                    ui.add_space(22.0);
+
+                    ui.horizontal(|ui| {
+                        let btn = |ui: &mut egui::Ui, label: &str, w: f32, col: Color32, fill: bool| -> bool {
+                            let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 34.0), Sense::click());
+                            let hov = resp.hovered();
+                            let bg = if fill { Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), if hov { 60 } else { 36 }) }
+                                     else if hov { p.surf3 } else { p.surf };
+                            ui.painter().rect(r, Rounding::same(7.0), bg,
+                                Stroke::new(1.0_f32, if fill || hov { col } else { p.border }));
+                            ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, label,
+                                FontId::monospace(9.5), if fill || hov { col } else { p.dim });
+                            resp.clicked()
+                        };
+                        if can_save_first && btn(ui, "SAVE AS…", 100.0, p.play, true) { action = Some(1); }
+                        if btn(ui, "QUIT WITHOUT SAVING", 170.0, p.rec, true) { action = Some(2); }
+                        if btn(ui, "CANCEL", 80.0, p.text, false) { action = Some(0); }
+                    });
+                    ui.add_space(12.0);
+                    ui.label(RichText::new("Esc to cancel")
+                        .font(FontId::monospace(8.5))
+                        .color(Color32::from_rgba_unmultiplied(p.text.r(), p.text.g(), p.text.b(), 50)));
+                });
+            });
+
+        if esc { action = Some(0); }
+        match action {
+            Some(0) => self.show_close_confirm = false,
+            Some(1) => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Project File", &["bin"])
+                    .save_file()
+                {
+                    self.handle_command(Command::SaveProjectAs(path.to_string_lossy().to_string()));
+                    self.quit_now(ctx);
+                } // dialog cancelled: stay on the confirm card
+            }
+            Some(2) => self.quit_now(ctx),
+            _ => {}
+        }
     }
 }

@@ -5,7 +5,10 @@ mod export;
 mod gui;
 mod themes;
 mod config;
+mod script;
+mod script_ui;
 
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -14,6 +17,7 @@ use state::{AppState, RecorderState, Command, dispatch_command, PlaybackState, S
 use audio_output::{play_segment_async, play_project_async, ProjectSnapshot, NO_SEGMENT};
 use colored::*;
 use serde::{Deserialize, Serialize};
+use script::{ScriptState, ScrollMode};
 
 // ** input **
 // Microphone -> audio_input.rs ->(samples only)
@@ -51,6 +55,13 @@ pub struct AppSettings {
     pub pre_roll_enabled: bool, // play the audio preceding a take before recording starts (cueing)
     pub pre_roll_secs: f32, // how many seconds of preceding audio to cue
     pub default_export_dir: Option<String>, // if set, the WAV export file-dialog opens here instead of the project dir
+    // -- script / teleprompter panel
+    pub script_open: bool,          // is the SCRIPT side panel showing
+    pub script_wpm: f32,            // auto-scroll speed in words per minute
+    pub script_font_px: f32,        // prompter text size
+    pub script_mode: ScrollMode,    // manual / scroll while recording / free-run
+    pub script_auto_advance: bool,  // CONFIRM moves to the next paragraph, retakes snap back
+    pub script_auto_label: bool,    // name a confirmed segment after the paragraph it read
 }
 
 impl Default for AppSettings {
@@ -61,6 +72,12 @@ impl Default for AppSettings {
             pre_roll_enabled: true,
             pre_roll_secs: 3.0,
             default_export_dir: None,
+            script_open: false,
+            script_wpm: 150.0,
+            script_font_px: 30.0,
+            script_mode: ScrollMode::WithRecording,
+            script_auto_advance: true,
+            script_auto_label: false,
         }
     }
 }
@@ -112,6 +129,8 @@ pub struct RecorderApp {
     pub rename_focus_pending:    bool,
     pub show_keybindings:  bool,
     pub show_settings:     bool,
+    pub show_close_confirm: bool, // "unsaved work, really quit?" dialog
+    pub allow_close:       bool,  // set once the person has confirmed, lets the window close
     pub theme:             themes::ThemeKind,
     pub palette:           themes::Palette,
     pub settings:          AppSettings,
@@ -129,6 +148,9 @@ pub struct RecorderApp {
     pub live_sample_cursor: usize,
     // switch between minimal and advanced mode
     pub minimal_mode: bool,
+    // teleprompter state. RefCell because handle_command(&self) must nudge the script
+    // position on confirm / retake; only ever touched from the GUI thread
+    pub script: RefCell<ScriptState>,
     // what is currently on disk, so we only write when something actually changed
     pub saved_config:      config::SavedConfig,
 }
@@ -143,6 +165,13 @@ impl RecorderApp {
         let saved_config = config::SavedConfig::load();
         let theme = saved_config.theme.clone();
         let palette = themes::palette_for(&theme);
+        // scripts now live inside project files. A script from the old global file is
+        // attached (once) to the project that is open at launch
+        if let Some(text) = script::take_legacy_script() {
+            let mut rec = recorder.lock().unwrap();
+            rec.script = text;
+            rec.script_gen += 1;
+        }
         Self {
             recorder,
             _stream: stream,
@@ -163,6 +192,8 @@ impl RecorderApp {
             rename_focus_pending:    false,
             show_keybindings:  false,
             show_settings:     false,
+            show_close_confirm: false,
+            allow_close:       false,
             theme,
             palette,
             settings:          saved_config.settings.clone(),
@@ -170,6 +201,7 @@ impl RecorderApp {
             live_peaks:        VecDeque::new(),
             live_sample_cursor: 0,
             minimal_mode: false,
+            script: RefCell::new(ScriptState::default()),
             saved_config,
         }
     }
@@ -319,7 +351,10 @@ impl RecorderApp {
         match cmd {
             Command::StopRecording => {
                 // STOP during the pre-roll cue = cancel this take
-                if self.cancel_pre_roll() { return; }
+                if self.cancel_pre_roll() {
+                    if self.settings.script_auto_advance { self.script.borrow_mut().on_discarded(); }
+                    return;
+                }
                 {
                     let mut rec = self.recorder.lock().unwrap();
                     rec.stop_recording(); // change to reviewing
@@ -339,11 +374,26 @@ impl RecorderApp {
                 }
                 drop(rec);
                 let mut rec = self.recorder.lock().unwrap();
+                // a plain new take (not a retake / insert of an existing slot)
+                let append = !rec.is_insertion && rec.project.editing_index.is_none();
+                {
+                    let mut sc = self.script.borrow_mut();
+                    if append && self.settings.script_auto_label {
+                        if let (Some(label), Some(cur)) = (sc.label_for_take(), rec.current.as_mut()) {
+                            if cur.label.is_none() { cur.label = Some(label); }
+                        }
+                    }
+                    if self.settings.script_auto_advance { sc.on_approved(append); }
+                    else { sc.take_active = false; }
+                }
                 dispatch_command(&mut rec, Command::Approve);
             }
 
             Command::Reject => { // gated by playback state
-                if self.cancel_pre_roll() { return; } // reject during the cue = cancel the take
+                if self.cancel_pre_roll() { // reject during the cue = cancel the take
+                    if self.settings.script_auto_advance { self.script.borrow_mut().on_discarded(); }
+                    return;
+                }
                 let rec = self.recorder.lock().unwrap();
                 if rec.playback_state == PlaybackState::Playing {
                     println!("Wait for playback to finish before rejecting.");
@@ -351,6 +401,7 @@ impl RecorderApp {
                 }
                 drop(rec);
                 let mut rec = self.recorder.lock().unwrap();
+                if self.settings.script_auto_advance { self.script.borrow_mut().on_discarded(); }
                 dispatch_command(&mut rec, Command::Reject);
             }
 
@@ -361,6 +412,7 @@ impl RecorderApp {
                     return;
                 }
                 drop(rec);
+                if self.settings.script_auto_advance { self.script.borrow_mut().on_retake(); }
                 self.dispatch_with_pre_roll(Command::RetryCurrentTake);
             }
 
@@ -418,7 +470,12 @@ impl RecorderApp {
             // commands that start a take go through the pre-roll cue
             other @ (Command::StartRecording
                    | Command::RetrySegment(_)
-                   | Command::InsertAfter(_)) => self.dispatch_with_pre_roll(other),
+                   | Command::InsertAfter(_)) => {
+                // StartRecording = a normal new take at the end; the others redo / insert an old slot
+                let append = matches!(other, Command::StartRecording);
+                self.script.borrow_mut().on_take_started(append);
+                self.dispatch_with_pre_roll(other)
+            }
 
             other => {
                 let mut rec = self.recorder.lock().unwrap();
@@ -761,7 +818,7 @@ fn run_cli() {
                     println!("         expand 3 1.5   (add 1.5s to silence segment 3)");
                 }
             }
-            // move <n> up | down | <m>  ->  reorder segment n (1-based), <m> = new position
+            // move <n> up | down | <m>  ->  reorder segment n (1-based); <m> = new position
             "move" => {
                 let count = app.recorder.lock().unwrap().get_segment_count();
                 let from = parts.get(1).and_then(|s| s.parse::<usize>().ok()).filter(|&n| n >= 1 && n <= count);
@@ -783,7 +840,7 @@ fn run_cli() {
                     }
                 }
             }
-            // label <n> [text...]  ->  name segment n (1-based), no text clears the name
+            // label <n> [text...]  ->  name segment n (1-based); no text clears the name
             "label" => {
                 match parts.get(1).and_then(|s| s.parse::<usize>().ok()).filter(|&n| n >= 1) {
                     Some(n) => {

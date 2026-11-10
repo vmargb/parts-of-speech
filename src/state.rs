@@ -20,9 +20,18 @@ pub struct Segment { // a single recording take
 
 pub const MAX_LABEL_CHARS: usize = 60; // before turning into ellipses
 
-// bincode is positional, so adding/removing a field breaks old files
-// new saves start with this 8 byte header
-const PROJECT_MAGIC: &[u8; 8] = b"POSPRJ02";
+// bincode is positional, so adding/removing a field breaks old files. New saves start with
+// this 8 byte header; files without it are decoded with the legacy (v1) layout below
+// v3 = project + script. v2 = project only (labels). Both are readable, only v3 is written
+const PROJECT_MAGIC: &[u8; 8] = b"POSPRJ03";
+const PROJECT_MAGIC_V2: &[u8; 8] = b"POSPRJ02";
+
+// the teleprompter script that belongs to a project, stored right after it in the file
+#[derive(Serialize, Deserialize, Default, Clone)]
+pub struct ScriptBlob {
+    pub text: String,
+    pub block: u32, // paragraph the reading position was at
+}
 
 // project layout from before labels existed, only used to open old save files
 #[derive(Serialize, Deserialize)]
@@ -135,6 +144,12 @@ pub struct RecorderState {
     pub next_current: Option<Segment>, // redo backup for uncommitted segment
     pub save_path: Option<String>, // where the project is saved
     pub pre_rolling: bool, // true while pre-roll cue is playing
+    // teleprompter script of this project. Kept outside `Project` so it isn't part of the
+    // audio undo history; written into the project file by write_project
+    pub script: String,
+    pub script_block: usize,
+    // bumped whenever a project file is loaded so the GUI knows to swap in its script
+    pub script_gen: u64,
 }
 
 // holds the the current segment being recorded, the state
@@ -161,6 +176,9 @@ impl RecorderState { // master struct
             next_current: None,
             save_path: None,
             pre_rolling: false,
+            script: String::new(),
+            script_block: 0,
+            script_gen: 0,
         }
     }
 
@@ -207,23 +225,36 @@ impl RecorderState { // master struct
         w.write_all(PROJECT_MAGIC)?;
         bincode::serialize_into(&mut w, &self.project)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+        let blob = ScriptBlob { text: self.script.clone(), block: self.script_block as u32 };
+        bincode::serialize_into(&mut w, &blob)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
         w.flush()
     }
 
-    fn decode_project(data: &[u8]) -> Result<Project, Box<dyn std::error::Error>> {
-        match data.strip_prefix(PROJECT_MAGIC) {
-            Some(body) => Ok(bincode::deserialize(body)?),
-            // no header: saved before labels existed
-            None => Ok(bincode::deserialize::<ProjectV1>(data)?.into()),
+    fn decode_project(data: &[u8]) -> Result<(Project, ScriptBlob), Box<dyn std::error::Error>> {
+        if let Some(body) = data.strip_prefix(PROJECT_MAGIC) {
+            let mut cur = std::io::Cursor::new(body);
+            let project: Project = bincode::deserialize_from(&mut cur)?;
+            // a damaged script must never cost anyone their audio
+            let blob: ScriptBlob = bincode::deserialize_from(&mut cur).unwrap_or_default();
+            return Ok((project, blob));
         }
+        if let Some(body) = data.strip_prefix(PROJECT_MAGIC_V2) {
+            return Ok((bincode::deserialize(body)?, ScriptBlob::default()));
+        }
+        // no header: saved before labels existed
+        Ok((bincode::deserialize::<ProjectV1>(data)?.into(), ScriptBlob::default()))
     }
 
     pub fn load_from_disk(&mut self, path: String) -> Result<(), Box<dyn std::error::Error>> {
         let data = std::fs::read(&path)?;
-        let project = Self::decode_project(&data)?;
+        let (project, script) = Self::decode_project(&data)?;
         
         self.project = project.clone();
         self.save_path = Some(path);
+        self.script = script.text;
+        self.script_block = script.block as usize;
+        self.script_gen += 1; // tell the GUI to swap its script
         
         // reset history on load
         self.history = vec![project];
