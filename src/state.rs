@@ -220,16 +220,23 @@ impl RecorderState { // master struct
     }
 
     // header + bincode, streamed straight to the file so a long project isn't copied in RAM twice
+    // now does atomic file save so that a crash doesn't corrupt project save bin
     fn write_project(&self, path: &str) -> std::io::Result<()> {
         use std::io::Write;
-        let mut w = std::io::BufWriter::new(std::fs::File::create(path)?);
-        w.write_all(PROJECT_MAGIC)?;
-        bincode::serialize_into(&mut w, &self.project)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-        let blob = ScriptBlob { text: self.script.clone(), block: self.script_block as u32 };
-        bincode::serialize_into(&mut w, &blob)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-        w.flush()
+        let tmp_path = format!("{}.tmp", path);
+        {
+            let mut w = std::io::BufWriter::new(std::fs::File::create(&tmp_path)?);
+            w.write_all(PROJECT_MAGIC)?;
+            bincode::serialize_into(&mut w, &self.project)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+            let blob = ScriptBlob { text: self.script.clone(), block: self.script_block as u32 };
+            bincode::serialize_into(&mut w, &blob)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+            w.flush()?;
+            w.get_ref().sync_all()?;
+        }
+        std::fs::rename(tmp_path, path)?;
+        Ok(())
     }
 
     fn decode_project(data: &[u8]) -> Result<(Project, ScriptBlob), Box<dyn std::error::Error>> {
