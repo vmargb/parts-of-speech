@@ -577,9 +577,9 @@ impl RecorderApp {
             let ip  = rec.playback_state == PlaybackState::Playing;
             let ii  = matches!(rec.state, AppState::Idle);
             let td: f32 = rec.project.segments.iter().map(|s| s.duration_seconds(sr)).sum();
-            // (index, sample_count, duration_secs, is_silence, label)
-            let meta: Vec<(usize, usize, f32, bool, Option<String>)> = rec.project.segments.iter().enumerate()
-                .map(|(i, s)| (i, s.samples.len(), s.duration_seconds(sr), s.is_silence, s.label.clone()))
+            // (index, sample_count, duration_secs, is_silence, label, needs_retry)
+            let meta: Vec<(usize, usize, f32, bool, Option<String>, bool)> = rec.project.segments.iter().enumerate()
+                .map(|(i, s)| (i, s.samples.len(), s.duration_seconds(sr), s.is_silence, s.label.clone(), s.needs_retry))
                 .collect();
             (rec.get_segment_count(), ip, ii, td, meta)
         }; 
@@ -589,6 +589,9 @@ impl RecorderApp {
             self.rename_idx = None;
         }
 
+        let flagged = meta.iter().filter(|m| m.5 && !m.3).count();
+        let mut jump_to_flagged = false;
+
         let p = &self.palette;
 
         ui.horizontal(|ui| {
@@ -596,6 +599,18 @@ impl RecorderApp {
             if seg_count > 0 {
                 ui.add_space(6.0);
                 ui.label(RichText::new(format!("{} ", seg_count)).font(FontId::monospace(9.0)).color(p.mono));
+                if flagged > 0 {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(format!("{} flagged", flagged))
+                        .font(FontId::monospace(9.0)).color(p.rec).strong());
+                    let next = egui::Button::new(RichText::new("NEXT (N)").font(FontId::monospace(8.0))).small();
+                    if ui.add_enabled(is_idle && !is_playing, next)
+                        .on_hover_text("Jump to the next segment flagged for retry")
+                        .clicked()
+                    {
+                        jump_to_flagged = true;
+                    }
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let m = (total_dur / 60.0) as u32;
                     let s = (total_dur % 60.0) as u32;
@@ -621,6 +636,8 @@ impl RecorderApp {
             return;
         }
 
+        if jump_to_flagged { self.jump_to_next_flagged(); }
+
         let available_height = ui.available_height();
         let reserved_height  = 90.0;
         let scroll_height    = (available_height - reserved_height).max(100.0);
@@ -635,11 +652,11 @@ impl RecorderApp {
             .max_height(scroll_height)
             .auto_shrink([false, true])
             .show(ui, |ui| {
-                for (idx, n, dur, is_silence, label) in &meta {
+                for (idx, n, dur, is_silence, label, needs_retry) in &meta {
                     let selected = self.selected_segment == Some(*idx);
                     let req = self.draw_segment_row(ui, ctx, *idx, *n, *dur, *is_silence,
                                                     label.as_deref(), meta.len(),
-                                                    is_playing, is_idle, selected);
+                                                    is_playing, is_idle, selected, *needs_retry);
                     if let Some(edge) = req { preview_request = Some(edge); }
                     // FIX: slightly more space between rows
                     ui.add_space(5.0); 
@@ -674,13 +691,26 @@ impl RecorderApp {
         }
     }
 
+    // expand and scroll to the next flagged row after the expanded one (wraps)
+    fn jump_to_next_flagged(&mut self) {
+        let next = {
+            let rec = self.recorder.lock().unwrap_or_else(|e| e.into_inner());
+            rec.next_flagged(self.selected_segment)
+        };
+        if let Some(idx) = next {
+            self.selected_segment  = Some(idx);
+            self.seek_offset_secs  = 0.0;
+            self.scroll_to_segment = Some(idx);
+        }
+    }
+
     // -- Segment row -----------------------------------------------------------
     #[allow(clippy::too_many_arguments)]
     fn draw_segment_row(
         &mut self, ui: &mut egui::Ui, ctx: &egui::Context,
         idx: usize, samples: usize, duration: f32, is_silence: bool,
         label: Option<&str>, seg_count: usize,
-        is_playing: bool, is_idle: bool, is_selected: bool,
+        is_playing: bool, is_idle: bool, is_selected: bool, needs_retry: bool,
     ) -> Option<(usize, SeekKind)> {
         let p = &self.palette;
 
@@ -699,7 +729,13 @@ impl RecorderApp {
         let n_btns   = if is_idle && !is_playing { if is_silence { 3 } else { 4 } } else { 0 };
         // narrow column of move up / move down arrows to the left of the text buttons
         let arrows_w = 22.0_f32 + btn_gap;
-        let btns_total = if n_btns > 0 { n_btns as f32 * btn_w + (n_btns - 1) as f32 * btn_gap + 8.0 + arrows_w } else { 0.0 };
+        // the flag toggle stays available during playback, so you can mark while listening
+        let show_flag = is_idle && !is_silence;
+        let flag_w    = if show_flag { 22.0_f32 + btn_gap } else { 0.0 };
+        let btns_total = flag_w + if n_btns > 0 {
+            n_btns as f32 * btn_w + (n_btns - 1) as f32 * btn_gap + 8.0 + arrows_w
+        } else if show_flag { 8.0 } else { 0.0 };
+        let flagged   = needs_retry && !is_silence;
 
         // -- allocate the whole row (advances layout cursor) -------------------
         let (row_rect, _) = ui.allocate_exact_size(Vec2::new(row_w, total_h), Sense::hover());
@@ -715,6 +751,12 @@ impl RecorderApp {
             self.last_scrolled_segment = Some(idx);
         }
 
+        // jump-to-flagged target
+        if self.scroll_to_segment == Some(idx) {
+            ui.scroll_to_rect(row_rect, Some(egui::Align::Center));
+            self.scroll_to_segment = None;
+        }
+
         // -- background & border -----------------------------------------------
         // Silence rows use a desaturated blue tint so they're immediately
         // distinguishable from recorded audio
@@ -727,6 +769,10 @@ impl RecorderApp {
         let border_col = if is_silence {
             if is_selected { blend(p.border, p.blue, 0.70) } else { blend(p.border, p.blue, 0.40) }
         } else if is_selected { blend(p.border, p.blue, 0.5) } else { p.border };
+
+        // rows flagged for retry get a red tint
+        let bg = if flagged { blend(bg, p.rec, 0.10) } else { bg };
+        let border_col = if flagged { blend(border_col, p.rec, 0.65) } else { border_col };
 
         // highlight for the row that is currently playing
         let bg = if is_now_playing { blend(bg, p.amber, 0.16) } else { bg };
@@ -788,6 +834,14 @@ impl RecorderApp {
             ui.painter().text(badge_rect.center(), egui::Align2::CENTER_CENTER,
                 "SILENCE", FontId::monospace(7.5),
                 blend(p.blue, p.text, 0.55));
+        } else if flagged {
+            // the badge takes the place of the sample count
+            let badge_rect = Rect::from_center_size(
+                Pos2::new(detail_x + 36.0, detail_y), Vec2::new(72.0, 14.0));
+            ui.painter().rect_filled(badge_rect, Rounding::same(3.0),
+                Color32::from_rgba_unmultiplied(p.rec.r(), p.rec.g(), p.rec.b(), 45));
+            ui.painter().text(badge_rect.center(), egui::Align2::CENTER_CENTER,
+                "NEEDS RETRY", FontId::monospace(7.5), blend(p.rec, p.text, 0.45));
         } else {
             ui.painter().text(Pos2::new(detail_x, detail_y),
                 egui::Align2::LEFT_CENTER,
@@ -817,6 +871,32 @@ impl RecorderApp {
 
         // -- action buttons (right side, explicit pixel positions) -------------
         let mut pending: Option<Command> = None;
+
+        // flag toggle, leftmost of the row controls
+        if show_flag {
+            let r = Rect::from_min_size(
+                Pos2::new(row_rect.max.x - btns_total + 4.0, row_rect.min.y + (main_h - btn_h) / 2.0),
+                Vec2::new(22.0, btn_h));
+            let resp = ui.interact(r, ui.id().with(("flag", idx)), Sense::click());
+            let hot = resp.hovered();
+            let col = if flagged || hot { p.rec } else { p.dim };
+            ui.painter().rect(r, Rounding::same(4.0),
+                if flagged || hot { Color32::from_rgba_unmultiplied(p.rec.r(), p.rec.g(), p.rec.b(), 35) } else { p.surf2 },
+                Stroke::new(1.0_f32, if flagged || hot { p.rec } else { p.border }));
+            // drawn flag: pole + pennant
+            let c = r.center();
+            ui.painter().line_segment(
+                [Pos2::new(c.x - 4.0, c.y - 7.0), Pos2::new(c.x - 4.0, c.y + 7.0)],
+                Stroke::new(1.5_f32, col));
+            ui.painter().add(egui::Shape::convex_polygon(
+                vec![Pos2::new(c.x - 4.0, c.y - 7.0), Pos2::new(c.x + 6.0, c.y - 3.5), Pos2::new(c.x - 4.0, c.y)],
+                col, Stroke::NONE));
+            if resp.on_hover_text(if flagged { "Clear retry flag" } else { "Flag for retry" }).clicked() {
+                pending = Some(Command::ToggleNeedsRetry(idx));
+                ctx.request_repaint();
+            }
+        }
+
         if is_idle && !is_playing {
             // Silence rows: INSERT  PLAY  DEL  (no RETRY silence isn't a take)
             // Normal rows:  INSERT  PLAY  RETRY  DEL
@@ -834,7 +914,7 @@ impl RecorderApp {
             let specs = if is_silence { specs_silence } else { specs_normal };
 
             // move up / move down (stacked arrows)
-            let arrows_x = row_rect.max.x - btns_total + 4.0;
+            let arrows_x = row_rect.max.x - btns_total + 4.0 + flag_w;
             for (k, up) in [true, false].into_iter().enumerate() {
                 let enabled = if up { idx > 0 } else { idx + 1 < seg_count };
                 let h_each  = (btn_h - 2.0) / 2.0;
@@ -863,7 +943,7 @@ impl RecorderApp {
                 }
             }
 
-            let start_x = row_rect.max.x - btns_total + 4.0 + arrows_w;
+            let start_x = row_rect.max.x - btns_total + 4.0 + flag_w + arrows_w;
             for (i, (lbl, col, cmd_fn)) in specs.iter().enumerate() {
                 let x = start_x + i as f32 * (btn_w + btn_gap);
                 let btn_rect = Rect::from_min_size(
@@ -1335,13 +1415,14 @@ impl RecorderApp {
     // -- footer ----------------------------------------------------------------
     fn draw_footer(&self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let p = &self.palette;
-        let (seg_count, is_idle, is_playing, current_save_path) = {
+        let (seg_count, is_idle, is_playing, current_save_path, flagged) = {
             let rec = self.recorder.lock().unwrap_or_else(|e| e.into_inner());
             (
                 rec.get_segment_count(),
                 matches!(rec.state, AppState::Idle),
                 rec.playback_state == PlaybackState::Playing,
-                rec.save_path.clone() 
+                rec.save_path.clone(),
+                rec.flagged_count(),
             )
         };
 
@@ -1446,6 +1527,11 @@ impl RecorderApp {
                 }
             }
 
+            if flagged > 0 {
+                ui.label(RichText::new(format!("⚠ {} still flagged for retry", flagged))
+                    .font(FontId::monospace(9.0)).color(p.amber));
+            }
+
             ui.add_space(4.0);
             // result of the last segment export (fades out after a few seconds)
             let status = self.export_status.borrow().clone();
@@ -1506,6 +1592,7 @@ impl RecorderApp {
                         ("X",                     "Reject take",                 p.rec),
                         ("T",                     "Try again (re-record slot)",  p.amber),
                         ("P",                     "Play last segment / listen",  p.play),
+                        ("N",                     "Jump to next flagged take",   p.rec),
                         ("Ctrl-Z",                "Undo",                        p.muted),
                         ("Ctrl-Shift-Z / Ctrl-Y", "Redo",                        p.muted),
                         ("Tab",                   "Show / hide script panel",    p.amber),
@@ -1874,6 +1961,9 @@ impl RecorderApp {
             self.handle_script_keys(ctx);
         }
 
+        // handled after the closure, since it locks the recorder
+        let mut jump_to_flagged = false;
+
         ctx.input(|i| {
             // no recorder access inside this closure no deadlock possible.
             let ctrl = i.modifiers.ctrl || i.modifiers.command;
@@ -1924,6 +2014,11 @@ impl RecorderApp {
                     self.handle_command(Command::PlaySegment(count - 1));
                 }
             }
+            if i.key_pressed(egui::Key::N) && !ctrl && state_str == "idle" && !playing
+                && !self.minimal_mode // minimal mode has no segment list
+            {
+                jump_to_flagged = true;
+            }
             if ctrl && i.key_pressed(egui::Key::Z) && !i.modifiers.shift
                 && state_str == "idle" && !playing
             {
@@ -1936,6 +2031,8 @@ impl RecorderApp {
                 self.handle_command(Command::Redo);
             }
         });
+
+        if jump_to_flagged { self.jump_to_next_flagged(); }
     }
 
     fn draw_minimal_mode(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context) {

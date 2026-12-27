@@ -16,14 +16,18 @@ pub struct Segment { // a single recording take
     pub is_silence: bool,
     // projects are navigable by optional name instead of by index alone. None = unnamed.
     pub label: Option<String>,
+    // marked during a session to be re-recorded later
+    pub needs_retry: bool,
 }
 
 pub const MAX_LABEL_CHARS: usize = 60; // before turning into ellipses
 
 // bincode is positional, so adding/removing a field breaks old files. New saves start with
 // this 8 byte header; files without it are decoded with the legacy (v1) layout below
-// v3 = project + script. v2 = project only (labels). Both are readable, only v3 is written
-const PROJECT_MAGIC: &[u8; 8] = b"POSPRJ03";
+// v4 = v3 + needs_retry. v3 = project + script. v2 = project only (labels).
+// All are readable, only v4 is written
+const PROJECT_MAGIC: &[u8; 8] = b"POSPRJ04";
+const PROJECT_MAGIC_V3: &[u8; 8] = b"POSPRJ03";
 const PROJECT_MAGIC_V2: &[u8; 8] = b"POSPRJ02";
 
 // the teleprompter script that belongs to a project, stored right after it in the file
@@ -47,7 +51,29 @@ impl From<ProjectV1> for Project {
     fn from(old: ProjectV1) -> Self {
         Project {
             segments: old.segments.into_iter()
-                .map(|s| Segment { samples: s.samples, is_silence: s.is_silence, label: None })
+                .map(|s| Segment { samples: s.samples, is_silence: s.is_silence, label: None, needs_retry: false })
+                .collect(),
+            sample_rate: old.sample_rate,
+            channels: old.channels,
+            editing_index: old.editing_index,
+        }
+    }
+}
+// project layout used by v2 and v3 files (labels, no needs_retry)
+#[derive(Serialize, Deserialize)]
+struct SegmentV2 { samples: Vec<f32>, is_silence: bool, label: Option<String> }
+#[derive(Serialize, Deserialize)]
+struct ProjectV2 {
+    segments: Vec<SegmentV2>,
+    sample_rate: u32,
+    channels: u16,
+    editing_index: Option<usize>,
+}
+impl From<ProjectV2> for Project {
+    fn from(old: ProjectV2) -> Self {
+        Project {
+            segments: old.segments.into_iter()
+                .map(|s| Segment { samples: s.samples, is_silence: s.is_silence, label: s.label, needs_retry: false })
                 .collect(),
             sample_rate: old.sample_rate,
             channels: old.channels,
@@ -113,6 +139,8 @@ pub enum Command {
     DeleteSegment(usize),
     // name (or with None / empty text, un-name) the segment at the given index
     RenameSegment(usize, Option<String>),
+    // mark / unmark a segment to be re-recorded later
+    ToggleNeedsRetry(usize),
     // MoveSegment(from, to), take the segment at `from` and put it at index `to`
     MoveSegment(usize, usize),
     TrimStart(Option<usize>, f32),
@@ -247,8 +275,14 @@ impl RecorderState { // master struct
             let blob: ScriptBlob = bincode::deserialize_from(&mut cur).unwrap_or_default();
             return Ok((project, blob));
         }
+        if let Some(body) = data.strip_prefix(PROJECT_MAGIC_V3) {
+            let mut cur = std::io::Cursor::new(body);
+            let project: ProjectV2 = bincode::deserialize_from(&mut cur)?;
+            let blob: ScriptBlob = bincode::deserialize_from(&mut cur).unwrap_or_default();
+            return Ok((project.into(), blob));
+        }
         if let Some(body) = data.strip_prefix(PROJECT_MAGIC_V2) {
-            return Ok((bincode::deserialize(body)?, ScriptBlob::default()));
+            return Ok((bincode::deserialize::<ProjectV2>(body)?.into(), ScriptBlob::default()));
         }
         // no header: saved before labels existed
         Ok((bincode::deserialize::<ProjectV1>(data)?.into(), ScriptBlob::default()))
@@ -350,7 +384,7 @@ impl RecorderState { // master struct
     pub fn start_recording(&mut self) {
         self.state = AppState::Recording;
         self.is_insertion = false; // append not insert
-        self.current = Some(Segment { samples: Vec::new(), is_silence: false, label: None });
+        self.current = Some(Segment { samples: Vec::new(), is_silence: false, label: None, needs_retry: false });
         self.project.editing_index = None; // None: segment at end default
         // starting a new take invalidates old undo history for the previous take
         self.previous_current = None;
@@ -372,6 +406,7 @@ impl RecorderState { // master struct
                         self.project.segments.insert(idx, seg);
                     } else { // if replace, replace (a retake keeps the slot's name)
                         let mut seg = seg;
+                        seg.needs_retry = false; // the retake resolves the flag
                         if seg.label.is_none() {
                             seg.label = self.project.segments[idx].label.take();
                         }
@@ -405,7 +440,7 @@ impl RecorderState { // master struct
     pub fn retry_current_take(&mut self) {
         if self.state == AppState::Reviewing {
             // Create a new empty segment for the retry
-            self.current = Some(Segment { samples: Vec::new(), is_silence: false, label: None });
+            self.current = Some(Segment { samples: Vec::new(), is_silence: false, label: None, needs_retry: false });
             // Switch back to recording from Idle
             self.state = AppState::Recording; // automatically starts recording
             // IMPORTANT: We do NOT reset editing_index or is_insertion here.
@@ -421,7 +456,7 @@ impl RecorderState { // master struct
         
         self.project.editing_index = Some(index);
         self.is_insertion = false; // overwriting
-        self.current = Some(Segment { samples: Vec::new(), is_silence: false, label: None });
+        self.current = Some(Segment { samples: Vec::new(), is_silence: false, label: None, needs_retry: false });
         self.state = AppState::Recording;
         true
     }
@@ -432,7 +467,7 @@ impl RecorderState { // master struct
         
         self.project.editing_index = Some(after_index + 1); // index after
         self.is_insertion = true; // inserting
-        self.current = Some(Segment { samples: Vec::new(), is_silence: false, label: None });
+        self.current = Some(Segment { samples: Vec::new(), is_silence: false, label: None, needs_retry: false });
         self.state = AppState::Recording;
         true
     }
@@ -451,6 +486,7 @@ impl RecorderState { // master struct
             samples: vec![0.0; count],
             is_silence: true,
             label: None,
+            needs_retry: false,
         }
     }
 
@@ -498,6 +534,28 @@ impl RecorderState { // master struct
         if seg.label == cleaned { return false; }
         seg.label = cleaned;
         true
+    }
+
+    // flip the "needs retry" flag. Only while Idle, and never on silence
+    pub fn toggle_needs_retry(&mut self, index: usize) -> bool {
+        if self.state != AppState::Idle { return false; }
+        let Some(seg) = self.project.segments.get_mut(index) else { return false };
+        if seg.is_silence { return false; }
+        seg.needs_retry = !seg.needs_retry;
+        true
+    }
+
+    pub fn flagged_count(&self) -> usize {
+        self.project.segments.iter().filter(|s| s.needs_retry && !s.is_silence).count()
+    }
+
+    // first flagged segment after `after`, wrapping around to the start
+    pub fn next_flagged(&self, after: Option<usize>) -> Option<usize> {
+        let len = self.project.segments.len();
+        let start = after.map_or(0, |i| i + 1);
+        (0..len)
+            .map(|k| (start + k) % len)
+            .find(|&i| self.project.segments[i].needs_retry && !self.project.segments[i].is_silence)
     }
 
     pub fn trim_start(&mut self, segment_index: Option<usize>, seconds: f32) -> bool {
@@ -876,16 +934,33 @@ mod tests {
 
         // a v2 file (project only, no script) still opens with an empty script
         let v2 = dir.join("pos_test_v2.bin");
+        let v2_layout = ProjectV2 {
+            segments: vec![SegmentV2 { samples: vec![0.1, 0.2], is_silence: false, label: Some("old".into()) }],
+            sample_rate: 48000, channels: 1, editing_index: None,
+        };
         let mut bytes = PROJECT_MAGIC_V2.to_vec();
-        bytes.extend(bincode::serialize(&rec.project).unwrap());
+        bytes.extend(bincode::serialize(&v2_layout).unwrap());
         std::fs::write(&v2, bytes).unwrap();
         let mut old = RecorderState::new(48000, 1);
         old.script = "stale".into();
         old.load_from_disk(v2.to_string_lossy().to_string()).unwrap();
         assert_eq!(old.get_segment_count(), 1);
         assert!(old.script.is_empty());
+        assert_eq!(old.project.segments[0].label.as_deref(), Some("old"));
+        assert!(!old.project.segments[0].needs_retry);
 
-        // a v3 file whose script bytes are cut off still gives the audio back
+        // a real v3 file (old segment layout + script)
+        let mut bytes = PROJECT_MAGIC_V3.to_vec();
+        bytes.extend(bincode::serialize(&v2_layout).unwrap());
+        bytes.extend(bincode::serialize(&ScriptBlob { text: "v3 script".into(), block: 2 }).unwrap());
+        let v3 = dir.join("pos_test_v3.bin");
+        std::fs::write(&v3, bytes).unwrap();
+        old.load_from_disk(v3.to_string_lossy().to_string()).unwrap();
+        assert_eq!((old.script.as_str(), old.script_block), ("v3 script", 2));
+        assert_eq!(old.project.segments[0].label.as_deref(), Some("old"));
+        assert!(!old.project.segments[0].needs_retry);
+
+        // a v4 file whose script bytes are cut off still gives the audio back
         let mut bytes = std::fs::read(&path).unwrap();
         bytes.truncate(bytes.len() - 6);
         let cut = dir.join("pos_test_cut.bin");
@@ -936,6 +1011,7 @@ pub fn dispatch_command(rec: &mut RecorderState, cmd: Command) {
                              from, to, rec.project.segments.len(), rec.state == AppState::Idle); }
         }
         Command::RenameSegment(i, label)  => { if rec.rename_segment(i, label) { rec.save_state(); } }
+        Command::ToggleNeedsRetry(i)      => { if rec.toggle_needs_retry(i) { rec.save_state(); } }
         Command::StopPlayback             => {} // handled in main.rs via AtomicBool
         Command::Undo                     => { rec.undo(); }
         Command::Redo                     => { rec.redo(); }
