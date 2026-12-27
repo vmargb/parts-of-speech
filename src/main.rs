@@ -158,11 +158,14 @@ pub struct RecorderApp {
 }
 
 impl RecorderApp {
-    pub fn new(on_new_data: impl Fn() + Send + 'static) -> Self {
+    pub fn new(on_new_data: impl Fn() + Send + 'static) -> Result<Self, String> {
         // run_gui passes ctx.request_repaint(), while CLI passes || {}
         let recorder = Arc::new(Mutex::new(RecorderState::new(48000, 1)));
-        let stream = audio_input::start_input_stream(recorder.clone(), on_new_data);
-        stream.play().unwrap();
+        let stream = audio_input::start_input_stream(recorder.clone(), on_new_data)
+            .map_err(|e| format!("Could not start audio input: {}", e))?;
+        stream
+            .play()
+            .map_err(|e| format!("Could not start audio input stream: {}", e))?;
         // restore the theme and settings from the last session (defaults if none)
         let saved_config = config::SavedConfig::load();
         let theme = saved_config.theme.clone();
@@ -174,7 +177,7 @@ impl RecorderApp {
             rec.script = text;
             rec.script_gen += 1;
         }
-        Self {
+        Ok(Self {
             recorder,
             _stream: stream,
             selected_segment:  None,
@@ -206,6 +209,20 @@ impl RecorderApp {
             minimal_mode: false,
             script: RefCell::new(ScriptState::default()),
             saved_config,
+        })
+    }
+
+    fn handle_playback_result(&self, result: Result<(), String>) {
+        if let Err(e) = result {
+            let message = format!("Audio playback failed: {}", e);
+            eprintln!("{}", message);
+            if let Ok(mut rec) = self.recorder.lock() {
+                rec.playback_state = PlaybackState::Idle;
+                rec.pre_rolling = false;
+            }
+            self.playing_segment.store(NO_SEGMENT, Ordering::Relaxed);
+            *self.export_status.borrow_mut() =
+                Some((message, true, self.frame_time + 8.0));
         }
     }
 
@@ -234,8 +251,8 @@ impl RecorderApp {
             drop(rec);
             // reset the stop flag before every new playback call
             self.stop_playback.store(false, Ordering::Relaxed);
-            play_segment_async(seg_clone, sample_rate, self.recorder.clone(),
-                self.stop_playback.clone(), || {});
+            self.handle_playback_result(play_segment_async(seg_clone, sample_rate, self.recorder.clone(),
+                self.stop_playback.clone(), || {}));
         }
     }
 
@@ -260,8 +277,8 @@ impl RecorderApp {
             let preview_seg = Segment { samples: preview_samples, is_silence: false, label: None };
             drop(rec);
             self.stop_playback.store(false, Ordering::Relaxed);
-            play_segment_async(preview_seg, sr, self.recorder.clone(),
-                self.stop_playback.clone(), || {});
+            self.handle_playback_result(play_segment_async(preview_seg, sr, self.recorder.clone(),
+                self.stop_playback.clone(), || {}));
         }
     }
 
@@ -309,7 +326,7 @@ impl RecorderApp {
 
         self.stop_playback.store(false, Ordering::Relaxed);
         let recorder = self.recorder.clone();
-        play_segment_async(
+        self.handle_playback_result(play_segment_async(
             Segment { samples: cue, is_silence: false, label: None },
             sample_rate,
             self.recorder.clone(),
@@ -318,7 +335,7 @@ impl RecorderApp {
             move || {
                 if let Ok(mut rec) = recorder.lock() { rec.pre_rolling = false; }
             },
-        );
+        ));
     }
 
     // abandon a take that is still in its pre-roll cue, nothing has been recorded
@@ -344,8 +361,8 @@ impl RecorderApp {
         self.stop_playback.store(false, Ordering::Relaxed);
         // highlight the first row immediately instead of waiting for the audio thread
         self.playing_segment.store(start_idx, Ordering::Relaxed);
-        play_project_async(snapshot, self.recorder.clone(),
-            self.stop_playback.clone(), self.playing_segment.clone(), || {});
+        self.handle_playback_result(play_project_async(snapshot, self.recorder.clone(),
+            self.stop_playback.clone(), self.playing_segment.clone(), || {}));
     }
 
     // PlaySegment / PlayAll / PlayFrom / Export are handled here because they need either
@@ -430,8 +447,8 @@ impl RecorderApp {
                     let sample_rate = rec.project.sample_rate;
                     drop(rec);
                     self.stop_playback.store(false, Ordering::Relaxed);
-                    play_segment_async(seg_clone, sample_rate, self.recorder.clone(),
-                        self.stop_playback.clone(), || {});
+                    self.handle_playback_result(play_segment_async(seg_clone, sample_rate, self.recorder.clone(),
+                        self.stop_playback.clone(), || {}));
                 }
             }
 
@@ -449,8 +466,22 @@ impl RecorderApp {
                 let rec = self.recorder.lock().unwrap();
                 // Use the provided path, or fallback to output.wav
                 let path = custom_path.unwrap_or_else(|| "output.wav".into());
-                export::export_wav(&rec.project, &path);
-                println!("Exported to {}", path);
+                let result = export::export_wav(&rec.project, &path);
+                drop(rec);
+                match result {
+                    Ok(()) => {
+                        let message = format!("Exported to {}", path);
+                        println!("{}", message);
+                        *self.export_status.borrow_mut() =
+                            Some((message, false, self.frame_time + 8.0));
+                    }
+                    Err(e) => {
+                        let message = format!("Export failed: {}", e);
+                        eprintln!("{}", message);
+                        *self.export_status.borrow_mut() =
+                            Some((message, true, self.frame_time + 8.0));
+                    }
+                }
             }
 
             Command::ExportSegments(dir) => {
@@ -653,18 +684,28 @@ fn run_gui() {
         ..Default::default()
     };
 
-    eframe::run_native(
+    if let Err(e) = eframe::run_native(
         "Parts of Speech",
         options,
         Box::new(|cc| {
             let ctx = cc.egui_ctx.clone();
-            Ok(Box::new(RecorderApp::new(move || ctx.request_repaint())))
+            let app = RecorderApp::new(move || ctx.request_repaint())
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+            Ok(Box::new(app))
         }),
-    ).unwrap();
+    ) {
+        eprintln!("GUI error: {}", e);
+    }
 }
 
 fn run_cli() {
-    let mut app = RecorderApp::new(|| {});
+    let mut app = match RecorderApp::new(|| {}) {
+        Ok(app) => app,
+        Err(e) => {
+            eprintln!("Failed to start audio input: {}", e);
+            return;
+        }
+    };
     let mut clear = true;
 
     loop {

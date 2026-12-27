@@ -20,22 +20,26 @@ pub fn play_segment_async(
     recorder: Arc<Mutex<crate::state::RecorderState>>,
     stop_flag: Arc<AtomicBool>,
     on_done: impl Fn() + Send + 'static,
-) {
+) -> Result<(), String> {
+    let channels = NonZeroU16::new(1)
+        .ok_or_else(|| "Invalid channel count".to_string())?; // segments are always mono now after downmix
+    let rate = NonZeroU32::new(sample_rate)
+        .ok_or_else(|| "Invalid sample rate".to_string())?;
+
+    let mut handle = DeviceSinkBuilder::open_default_sink()
+        .map_err(|e| format!("Failed to open default audio output device: {}", e))?;
+    handle.log_on_drop(false);
+
     // set as playing before spawning to disable input
     {
-        let mut rec = recorder.lock().unwrap();
+        let mut rec = recorder
+            .lock()
+            .map_err(|_| "Could not lock recorder state".to_string())?;
         rec.playback_state = PlaybackState::Playing;
     }
 
     std::thread::spawn(move || {
-        let mut handle = DeviceSinkBuilder::open_default_sink()
-            .expect("Failed to open default audio device");
-        handle.log_on_drop(false);
-
         let player = Player::connect_new(handle.mixer()); // connect to audio device
-
-        let channels = NonZeroU16::new(1).unwrap(); // segments are always mono now after downmix
-        let rate = NonZeroU32::new(sample_rate).unwrap();
         let source = SamplesBuffer::new(channels, rate, segment.samples); // copy of audio segment
 
         player.append(source);
@@ -52,6 +56,7 @@ pub fn play_segment_async(
         }
         on_done(); // callback, update UI
     });
+    Ok(())
 }
 
 // sentinel stored in `current_segment` when no project playback is running
@@ -65,19 +70,26 @@ pub fn play_project_async(
     stop_flag: Arc<AtomicBool>,
     current_segment: Arc<AtomicUsize>,
     on_done: impl Fn() + Send + 'static,
-) {
+) -> Result<(), String> {
+    let rate = NonZeroU32::new(project_snapshot.sample_rate)
+        .ok_or_else(|| "Invalid sample rate".to_string())?;
+    let channels = NonZeroU16::new(1)
+        .ok_or_else(|| "Invalid channel count".to_string())?; // force mono like play_segment_async
+
+    let mut handle = DeviceSinkBuilder::open_default_sink()
+        .map_err(|e| format!("Failed to open default audio output device: {}", e))?;
+    handle.log_on_drop(false);
+
     {
-        let mut rec = recorder.lock().unwrap();
+        let mut rec = recorder
+            .lock()
+            .map_err(|_| "Could not lock recorder state".to_string())?;
         rec.playback_state = PlaybackState::Playing;
     }
 
     std::thread::spawn(move || {
         // build the queue first. Empty segments are skipped, so remember which project index each
         // queued source belongs to
-        let rate = NonZeroU32::new(project_snapshot.sample_rate)
-            .expect("Invalid sample rate");
-        let channels = NonZeroU16::new(1).unwrap(); // force mono like play_segment_async
-
         let mut order: Vec<usize> = Vec::new(); // order[k] = project index of k-th source
         let mut sources: Vec<SamplesBuffer> = Vec::new();
         for (offset, samples) in project_snapshot.segments.into_iter().enumerate() {
@@ -94,10 +106,6 @@ pub fn play_project_async(
             on_done();
             return;
         }
-
-        let mut handle = DeviceSinkBuilder::open_default_sink()
-            .expect("Failed to open default audio device");
-        handle.log_on_drop(false);
 
         let player = Player::connect_new(handle.mixer());
 
@@ -123,6 +131,7 @@ pub fn play_project_async(
         }
         on_done();
     });
+    Ok(())
 }
 
 // *** plain-data snapshot of the project

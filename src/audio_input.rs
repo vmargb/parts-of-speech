@@ -10,19 +10,25 @@ use crate::state::{AppState, RecorderState};
 pub fn start_input_stream(
     recorder: Arc<Mutex<RecorderState>>,
     on_new_data: impl Fn() + Send + 'static, // callback function to ctx.request_repaint
-) -> cpal::Stream {
+) -> Result<cpal::Stream, String> {
     let host = cpal::default_host();
-    let device = host.default_input_device().expect("No input device");
+    let device = host
+        .default_input_device()
+        .ok_or_else(|| "No input audio device is available".to_string())?;
     
     // get hardware config
-    let config = device.default_input_config().expect("Failed to get default input config");
+    let config = device
+        .default_input_config()
+        .map_err(|e| format!("Failed to get default input config: {}", e))?;
     let hardware_sample_rate = config.sample_rate(); // cpal::SampleRate
     let hardware_channels = config.channels(); // u16
 
     // sync RecorderState to hardware settings to avoid mismatch
     // e.g. mic set to 48000Hz in OS settings, but RecorderState 44100
     {
-        let mut rec = recorder.lock().unwrap();
+        let mut rec = recorder
+            .lock()
+            .map_err(|_| "Could not lock recorder state".to_string())?;
         rec.project.sample_rate = hardware_sample_rate;
         rec.project.channels = 1; // always use mono
         println!("Hardware: {}Hz, {} channel(s)", hardware_sample_rate, hardware_channels);
@@ -66,7 +72,8 @@ pub fn start_input_stream(
         },
         |err| eprintln!("input error: {:?}", err),
         None,
-    ).unwrap();
+    )
+    .map_err(|e| format!("Failed to create input stream: {}", e))?;
 
-    stream
+    Ok(stream)
 }
