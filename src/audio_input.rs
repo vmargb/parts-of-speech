@@ -52,14 +52,14 @@ pub fn start_input_stream(
                 if matches!(rec.state, AppState::Recording) && !rec.pre_rolling {
                     if let Some(seg) = rec.current.as_mut() {
                         if hardware_channels == 1 { // mono, just copy
-                            seg.samples.extend_from_slice(data);
+                            std::sync::Arc::make_mut(&mut seg.samples).extend_from_slice(data);
                         } else {
                             // stereo (or more), down-mix to Mono
                             // .chunks_exact(2) gives [[L, R], [L, R], ...] so L + R / 2
                             let mono_data = data //.into() converts u16 into usize
                                 .chunks_exact(hardware_channels as usize)
                                 .map(|frame| frame.iter().sum::<f32>() / hardware_channels as f32);
-                            seg.samples.extend(mono_data);
+                            std::sync::Arc::make_mut(&mut seg.samples).extend(mono_data);
                         }
                         true // samples written, request repaint
                     } else { false }
