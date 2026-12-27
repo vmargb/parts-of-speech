@@ -8,7 +8,7 @@ mod config;
 mod script;
 mod script_ui;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -150,6 +150,10 @@ pub struct RecorderApp {
     // [live_sample_cursor..], which is always small (~50 ms of audio)
     // which keeps the clone O(new data) instead of O(total recording length)
     pub live_sample_cursor: usize,
+    // A/B review: was the latest review playback the previous take? (for highlighting)
+    pub ab_previous: Cell<bool>,
+    // waveform peaks for [previous, new], tagged with the audio they were computed from
+    pub ab_peaks: [Option<(state::Samples, Vec<f32>)>; 2],
     // switch between minimal and advanced mode
     pub minimal_mode: bool,
     // teleprompter state. RefCell because handle_command(&self) must nudge the script
@@ -209,6 +213,8 @@ impl RecorderApp {
             waveform_cache:    HashMap::new(),
             live_peaks:        VecDeque::new(),
             live_sample_cursor: 0,
+            ab_previous: Cell::new(false),
+            ab_peaks: [None, None],
             minimal_mode: false,
             script: RefCell::new(ScriptState::default()),
             saved_config,
@@ -252,7 +258,23 @@ impl RecorderApp {
             let seg_clone = seg.clone();
             let sample_rate = rec.project.sample_rate;
             drop(rec);
+            self.ab_previous.set(false);
             // reset the stop flag before every new playback call
+            self.stop_playback.store(false, Ordering::Relaxed);
+            self.handle_playback_result(play_segment_async(seg_clone, sample_rate, self.recorder.clone(),
+                self.stop_playback.clone(), || {}));
+        }
+    }
+
+    // the take a retake would replace (the "A" side while reviewing)
+    fn play_previous_segment(&self) {
+        let rec = self.recorder.lock().unwrap();
+        if rec.playback_state == PlaybackState::Playing { return; }
+        if let Some(seg) = rec.retake_original() {
+            let seg_clone = seg.clone();
+            let sample_rate = rec.project.sample_rate;
+            drop(rec);
+            self.ab_previous.set(true);
             self.stop_playback.store(false, Ordering::Relaxed);
             self.handle_playback_result(play_segment_async(seg_clone, sample_rate, self.recorder.clone(),
                 self.stop_playback.clone(), || {}));

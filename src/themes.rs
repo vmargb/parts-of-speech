@@ -59,6 +59,7 @@ impl ThemeKind {
     }
 }
 
+#[derive(Clone)]
 pub struct Palette {
     pub bg:     Color32,
     pub surf:   Color32,

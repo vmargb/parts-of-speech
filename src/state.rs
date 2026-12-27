@@ -525,6 +525,13 @@ impl RecorderState { // master struct
         }
     }
 
+    // The take a retake under review would replace, for A/B comparison. It isn't copied:
+    // the project keeps it untouched until approve(). None for new takes and insertions
+    pub fn retake_original(&self) -> Option<&Segment> {
+        if self.state != AppState::Reviewing || self.is_insertion { return None; }
+        self.project.editing_index.and_then(|i| self.project.segments.get(i))
+    }
+
     // *** Edit Methods ***
     // re record a specific segment (0-based)
     pub fn retry_segment(&mut self, index: usize) -> bool {

@@ -1,10 +1,11 @@
 use eframe::egui::{
     self, Color32, FontId, Pos2, Rect, RichText, Rounding, Sense, Stroke, Vec2,
 };
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use crate::state::{AppState, PlaybackState, Command};
 use crate::audio_output::NO_SEGMENT;
-use crate::RecorderApp;
+use crate::{compute_waveform_peaks, RecorderApp};
 use crate::themes::{ThemeKind, palette_for};
 
 
@@ -359,7 +360,7 @@ impl RecorderApp {
 
     // -- Transport Card --------------------------------------------------------
     fn draw_transport_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let (state_str, is_playing, seg_count, cur_samples, sample_rate, can_undo, can_redo) = {
+        let (state_str, is_playing, seg_count, cur_samples, sample_rate, can_undo, can_redo, comparing) = {
             let rec = self.recorder.lock().unwrap_or_else(|e| e.into_inner());
             let s = state_label(&rec);
             (s,
@@ -368,7 +369,8 @@ impl RecorderApp {
              rec.current.as_ref().map(|s| s.samples.len()).unwrap_or(0),
              rec.project.sample_rate,
              !rec.history.is_empty() || rec.previous_current.is_some(),
-             rec.history_index < rec.history.len().saturating_sub(1) || rec.next_current.is_some())
+             rec.history_index < rec.history.len().saturating_sub(1) || rec.next_current.is_some(),
+             rec.retake_original().is_some())
         };
 
         // if a segment is selected (expanded) in the list, PLAY ALL button
@@ -380,7 +382,7 @@ impl RecorderApp {
             None    => "PLAY ALL".to_string(),
         };
 
-        let p = &self.palette;
+        let p = self.palette.clone(); // copy, so the A/B panel can borrow self mutably
 
         egui::Frame {
             fill: p.surf, rounding: Rounding::same(10.0),
@@ -403,11 +405,13 @@ impl RecorderApp {
                 ui.label(RichText::new(if state_str != "idle" {
                     format!("{:02}:{:02}.{:02}", (secs/60.0) as u32, (secs%60.0) as u32, ((secs%1.0)*100.0) as u32)
                 } else { "00:00.00".into() })
-                    .font(FontId::monospace(52.0)).color(timer_col).strong());
+                    // smaller while comparing, so the segment list keeps its room
+                    .font(FontId::monospace(if comparing { 32.0 } else { 52.0 })).color(timer_col).strong());
                 ui.add_space(2.0);
                 let sub = match state_str {
                     "recording" => format!("recording  --  {} samples captured", cur_samples),
                     "cueing"    => "pre-roll  --  recording starts when it ends  --  SPACE to skip  --  S to cancel".into(),
+                    "reviewing" if comparing => "O previous -- P new -- C confirm new -- X keep previous".into(),
                     "reviewing" => "listen -- confirm or reject -- try again".into(),
                     _ if seg_count > 0 =>
                         format!("{} segment{}  --  ready", seg_count, if seg_count == 1 { "" } else { "s" }),
@@ -420,7 +424,7 @@ impl RecorderApp {
                 // Peaks are pre-computed in update_waveform_caches() so just
                 // read self.live_peaks here (VecDeque<f32> owned by RecorderApp)
                 // no shared state, so no locks or clones
-                if !self.live_peaks.is_empty() && state_str != "idle" {
+                if !comparing && !self.live_peaks.is_empty() && state_str != "idle" {
                     ui.add_space(6.0);
                     let wf_h = 38.0_f32;
                     let (wf_rect, _) = ui.allocate_exact_size(
@@ -465,6 +469,17 @@ impl RecorderApp {
                 }
             });
 
+            if comparing {
+                ui.add_space(8.0);
+                // the button row below runs 4 item spacings past the available width, so
+                // draw the panel that wide too, without widening the card any further
+                let mut rect = ui.available_rect_before_wrap();
+                rect.max.x += ui.spacing().item_spacing.x * 4.0;
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                self.draw_ab_compare(&mut child, ctx);
+                let h = child.min_rect().height();
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), h), Sense::hover());
+            }
             ui.add_space(16.0);
 
             // -- Primary row ---------------------------------------------------
@@ -475,6 +490,9 @@ impl RecorderApp {
                 let gap = 8.0_f32;
                 let w   = ((ui.available_width() - gap * 4.0) / 5.0).max(1.0);
                 let h   = 48.0_f32;
+                let confirm_lbl = if !comparing { "CONFIRM" }
+                    else if w < 80.0 { "USE NEW" } else { "CONFIRM (NEW)" };
+                let reject_lbl = if comparing { "KEEP PREV" } else { "REJECT" };
 
                 if is_playing {
                     // left two slots: dimmed placeholders
@@ -488,9 +506,9 @@ impl RecorderApp {
                     self.transport_btn(ui, ctx, stop_lbl, w, h, true, p.amber,
                         || self.handle_command(Command::StopPlayback));
                     ui.add_space(gap);
-                    self.transport_btn(ui, ctx, "CONFIRM", w, h, false, p.play,  || {});
+                    self.transport_btn(ui, ctx, confirm_lbl, w, h, false, p.play, || {});
                     ui.add_space(gap);
-                    self.transport_btn(ui, ctx, "REJECT",  w, h, false, p.rec,   || {});
+                    self.transport_btn(ui, ctx, reject_lbl, w, h, false, p.rec, || {});
                 } else {
                     self.transport_btn(ui, ctx, "RECORD", w, h,
                         state_str == "idle", p.rec,
@@ -500,7 +518,8 @@ impl RecorderApp {
                         state_str == "recording", p.muted,
                         || self.handle_command(Command::StopRecording));
                     ui.add_space(gap);
-                    let listen_lbl = if state_str == "reviewing" { "LISTEN" } else { "PLAY" };
+                    let listen_lbl = if comparing { "PLAY NEW" }
+                        else if state_str == "reviewing" { "LISTEN" } else { "PLAY" };
                     self.transport_btn(ui, ctx, listen_lbl, w, h,
                         state_str == "reviewing" || seg_count > 0, p.play,
                         || {
@@ -508,11 +527,11 @@ impl RecorderApp {
                             else if seg_count > 0 { self.handle_command(Command::PlaySegment(seg_count - 1)); }
                         });
                     ui.add_space(gap);
-                    self.transport_btn(ui, ctx, "CONFIRM", w, h,
+                    self.transport_btn(ui, ctx, confirm_lbl, w, h,
                         state_str == "reviewing", p.play,
                         || self.handle_command(Command::Approve));
                     ui.add_space(gap);
-                    self.transport_btn(ui, ctx, "REJECT", w, h,
+                    self.transport_btn(ui, ctx, reject_lbl, w, h,
                         state_str == "reviewing", p.rec,
                         || self.handle_command(Command::Reject));
                 }
@@ -548,6 +567,79 @@ impl RecorderApp {
                     || self.handle_command(Command::Redo));
             });
         });
+    }
+
+    // Side-by-side PREVIOUS vs NEW while a retake is under review. Both waveforms share
+    // one time axis, so a longer take looks longer
+    fn draw_ab_compare(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let (prev, new, sample_rate, is_playing) = {
+            let rec = self.recorder.lock().unwrap_or_else(|e| e.into_inner());
+            let (Some(prev), Some(new)) = (rec.retake_original(), rec.current.as_ref()) else { return };
+            (prev.samples.clone(), new.samples.clone(), rec.project.sample_rate,
+             rec.playback_state == PlaybackState::Playing)
+        };
+        // recompute only when the audio changed (new retake, trim)
+        for (slot, samples) in self.ab_peaks.iter_mut().zip([&prev, &new]) {
+            if !slot.as_ref().is_some_and(|(s, _)| Arc::ptr_eq(s, samples)) {
+                *slot = Some((samples.clone(), compute_waveform_peaks(samples, 100)));
+            }
+        }
+
+        let p = self.palette.clone();
+        let longest = prev.len().max(new.len()).max(1) as f32;
+        let secs = |n: usize| n as f32 / sample_rate.max(1) as f32;
+        let diff = secs(new.len()) - secs(prev.len());
+        let mut play: Option<bool> = None; // Some(true) = previous
+
+        ui.columns(2, |cols| {
+            for (i, ui) in cols.iter_mut().enumerate() {
+                let is_prev = i == 0;
+                let col = if is_prev { p.mono } else { p.amber };
+                let len = if is_prev { prev.len() } else { new.len() };
+                let active = is_playing && self.ab_previous.get() == is_prev;
+                egui::Frame::none()
+                    .fill(p.surf2).rounding(Rounding::same(6.0))
+                    .stroke(Stroke::new(1.0_f32, if active { col } else { p.border }))
+                    .inner_margin(egui::Margin::same(8.0))
+                    .show(ui, |ui| {
+                        ui.vertical_centered(|ui| {
+                            let title = if is_prev {
+                                format!("PREVIOUS  {:.2}s", secs(len))
+                            } else {
+                                format!("NEW  {:.2}s  ({:+.2}s)", secs(len), diff)
+                            };
+                            ui.label(RichText::new(title).font(FontId::monospace(10.0)).color(col).strong());
+
+                            let (r, _) = ui.allocate_exact_size(
+                                Vec2::new(ui.available_width(), 30.0), Sense::hover());
+                            if let Some((_, peaks)) = &self.ab_peaks[i] {
+                                let bar_w = r.width() * (len as f32 / longest) / peaks.len() as f32;
+                                for (k, &peak) in peaks.iter().enumerate() {
+                                    if len == 0 { break; }
+                                    // same dB scaling as the other waveforms
+                                    let level = ((20.0 * peak.max(1e-6).log10() + 60.0) / 60.0).clamp(0.0, 1.0);
+                                    ui.painter().rect_filled(
+                                        Rect::from_center_size(
+                                            Pos2::new(r.min.x + (k as f32 + 0.5) * bar_w, r.center().y),
+                                            Vec2::new((bar_w * 0.8).max(0.5), (level * r.height()).max(1.0))),
+                                        Rounding::ZERO, col);
+                                }
+                            }
+
+                            let label = if is_prev { "PLAY PREV (O)" } else { "PLAY NEW (P)" };
+                            let w = ui.available_width();
+                            self.transport_btn(ui, ctx, label, w, 24.0, !is_playing, col,
+                                || play = Some(is_prev));
+                        });
+                    });
+            }
+        });
+
+        match play {
+            Some(true)  => self.play_previous_segment(),
+            Some(false) => self.play_current_segment(),
+            None => {}
+        }
     }
 
     // transport button: text only, works at any height
@@ -1603,6 +1695,7 @@ impl RecorderApp {
                         ("X",                     "Reject take",                 p.rec),
                         ("T",                     "Try again (re-record slot)",  p.amber),
                         ("P",                     "Play last segment / listen",  p.play),
+                        ("O",                     "Retake review: play previous", p.mono),
                         ("N",                     "Jump to next flagged take",   p.rec),
                         ("Ctrl-Z",                "Undo",                        p.muted),
                         ("Ctrl-Shift-Z / Ctrl-Y", "Redo",                        p.muted),
@@ -1956,10 +2049,11 @@ impl RecorderApp {
         //   Audio thread: recorder mutex held -> waiting for egui lock
         // -> deadlock. Reading recorder state first, then dropping the mutex
         // before ctx.input(), breaks the cycle entirely.
-        let (state_str, playing, count) = {
+        let (state_str, playing, count, comparing) = {
             let rec = self.recorder.lock().unwrap_or_else(|e| e.into_inner());
             let s = state_label(&rec);
-            (s, rec.playback_state == PlaybackState::Playing, rec.get_segment_count())
+            (s, rec.playback_state == PlaybackState::Playing, rec.get_segment_count(),
+             rec.retake_original().is_some())
         }; // recorder mutex fully released here
 
         // typing a segment label: letters must not fire R / S / C / P ... shortcuts
@@ -1974,6 +2068,7 @@ impl RecorderApp {
 
         // handled after the closure, since it locks the recorder
         let mut jump_to_flagged = false;
+        let mut play_previous = false;
 
         ctx.input(|i| {
             // no recorder access inside this closure no deadlock possible.
@@ -2025,6 +2120,9 @@ impl RecorderApp {
                     self.handle_command(Command::PlaySegment(count - 1));
                 }
             }
+            if i.key_pressed(egui::Key::O) && !ctrl && comparing && !playing {
+                play_previous = true;
+            }
             if i.key_pressed(egui::Key::N) && !ctrl && state_str == "idle" && !playing
                 && !self.minimal_mode // minimal mode has no segment list
             {
@@ -2044,18 +2142,19 @@ impl RecorderApp {
         });
 
         if jump_to_flagged { self.jump_to_next_flagged(); }
+        if play_previous { self.play_previous_segment(); }
     }
 
     fn draw_minimal_mode(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context) {
-        let p = &self.palette;
+        let p = self.palette.clone(); // copy, so the A/B panel can borrow self mutably
 
         // snapshot state (lock & drop)
-        let (state_str, is_playing, cur_samples, sample_rate) = {
+        let (state_str, is_playing, cur_samples, sample_rate, comparing) = {
             let rec = self.recorder.lock().unwrap_or_else(|e| e.into_inner());
             let s = state_label(&rec);
             let ip = rec.playback_state == PlaybackState::Playing;
             let cs = rec.current.as_ref().map(|c| c.samples.len()).unwrap_or(0);
-            (s, ip, cs, rec.project.sample_rate)
+            (s, ip, cs, rec.project.sample_rate, rec.retake_original().is_some())
         };
 
         let secs = cur_samples as f32 / sample_rate.max(1) as f32;
@@ -2071,7 +2170,7 @@ impl RecorderApp {
         };
 
         ui.vertical_centered(|ui| {
-            ui.add_space(48.0);
+            ui.add_space(if comparing { 8.0 } else { 48.0 });
 
             // Timer
             let timer_color = match state_str {
@@ -2094,6 +2193,7 @@ impl RecorderApp {
                 "recording"               => "S to stop",
                 "cueing"                  => "pre-roll ...  SPACE to skip  ·  S to cancel",
                 "reviewing" if is_playing => "playing back ...",
+                "reviewing" if comparing  => "O previous  ·  P new  ·  C confirm  ·  X keep prev  ·  T retry",
                 "reviewing"               => "C confirm  ·  X reject  ·  T retry",
                 _                         => "R to record",
             };
@@ -2103,16 +2203,18 @@ impl RecorderApp {
                     .color(p.dim),
             );
 
-            ui.add_space(28.0);
+            ui.add_space(if comparing { 12.0 } else { 28.0 });
 
-            // Waveform slot, painted only when there is data
-            let wf_h = 54.0_f32;
+            // Waveform slot, painted only when there is data.
+            // The A/B panel takes its place while a retake is under review
+            if comparing { self.draw_ab_compare(ui, _ctx); }
+            let wf_h = if comparing { 0.0_f32 } else { 54.0 };
             let (wf_rect, _) = ui.allocate_exact_size(
                 Vec2::new(ui.available_width(), wf_h),
                 Sense::hover(),
             );
 
-            if !self.live_peaks.is_empty() && state_str != "idle" {
+            if !comparing && !self.live_peaks.is_empty() && state_str != "idle" {
                 let wf_color = if state_str == "recording" { p.rec } else { p.amber };
                 let n       = self.live_peaks.len();
                 let bar_w   = wf_rect.width() / n as f32;
@@ -2142,10 +2244,10 @@ impl RecorderApp {
                 }
             }
 
-            ui.add_space(32.0);
+            ui.add_space(if comparing { 14.0 } else { 32.0 });
 
             // primary action circle
-            let btn_size = 160.0_f32;
+            let btn_size = if comparing { 110.0_f32 } else { 160.0 };
             let (rect, resp) = ui.allocate_exact_size(
                 Vec2::new(btn_size, btn_size),
                 Sense::click(),
@@ -2194,7 +2296,7 @@ impl RecorderApp {
                 }
             }
 
-            ui.add_space(28.0);
+            ui.add_space(if comparing { 14.0 } else { 28.0 });
 
             // Review action row
             let row_h = 44.0_f32;
@@ -2222,7 +2324,7 @@ impl RecorderApp {
                     Stroke::new(1.0_f32, if rh { p.rec } else { p.border }),
                 );
                 ui.painter().text(reject_rect.center(), egui::Align2::CENTER_CENTER,
-                    "✖  REJECT", FontId::monospace(11.0),
+                    if comparing { "✖  KEEP PREV" } else { "✖  REJECT" }, FontId::monospace(11.0),
                     if rh { p.rec } else { p.muted });
 
                 // Retry (centre)
@@ -2256,7 +2358,7 @@ impl RecorderApp {
                     Stroke::new(1.0_f32, if ch { p.play } else { p.border }),
                 );
                 ui.painter().text(confirm_rect.center(), egui::Align2::CENTER_CENTER,
-                    "✔  CONFIRM", FontId::monospace(11.0),
+                    if comparing { "✔  CONFIRM (NEW)" } else { "✔  CONFIRM" }, FontId::monospace(11.0),
                     if ch { p.play } else { p.muted });
 
                 if rr.clicked() { self.handle_command(Command::Reject); }
