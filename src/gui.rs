@@ -43,6 +43,11 @@ fn settings_checkbox(ui: &mut egui::Ui, p: &crate::themes::Palette, on: bool) ->
 
 // -- eframe::App ---------------------------------------------------------------
 impl eframe::App for RecorderApp {
+    // the window is closing: let the background saver finish first
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.finish_saving();
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Capture wall time once per frame so sub-widgets can read it without
         // calling ctx.input() while holding any locks (deadlock prevention).
@@ -1415,7 +1420,7 @@ impl RecorderApp {
     // -- footer ----------------------------------------------------------------
     fn draw_footer(&self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let p = &self.palette;
-        let (seg_count, is_idle, is_playing, current_save_path, flagged) = {
+        let (seg_count, is_idle, is_playing, current_save_path, flagged, save_error) = {
             let rec = self.recorder.lock().unwrap_or_else(|e| e.into_inner());
             (
                 rec.get_segment_count(),
@@ -1423,6 +1428,7 @@ impl RecorderApp {
                 rec.playback_state == PlaybackState::Playing,
                 rec.save_path.clone(),
                 rec.flagged_count(),
+                rec.save_error(),
             )
         };
 
@@ -1527,6 +1533,11 @@ impl RecorderApp {
                 }
             }
 
+            if let Some(e) = &save_error {
+                ui.label(RichText::new("⚠ SAVE FAILED")
+                    .font(FontId::monospace(9.0)).color(p.rec).strong())
+                    .on_hover_text(e);
+            }
             if flagged > 0 {
                 ui.label(RichText::new(format!("⚠ {} still flagged for retry", flagged))
                     .font(FontId::monospace(9.0)).color(p.amber));
@@ -2366,7 +2377,9 @@ impl RecorderApp {
                     .save_file()
                 {
                     self.handle_command(Command::SaveProjectAs(path.to_string_lossy().to_string()));
-                    self.quit_now(ctx);
+                    // stay open if the save failed
+                    let saved = self.recorder.lock().unwrap_or_else(|e| e.into_inner()).save_error().is_none();
+                    if saved { self.quit_now(ctx); }
                 } // dialog cancelled: stay on the confirm card
             }
             Some(2) => self.quit_now(ctx),
