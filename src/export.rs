@@ -5,7 +5,7 @@ use crate::state::Project;
 // then convert the internal f32 samples to i16 (standard WAV format)
 // Write them sequentially to output.wav, which "appends" every chunk into one file
 
-pub fn export_wav(project: &Project, path: &str) {
+pub fn export_wav(project: &Project, path: &str) -> Result<(), String> {
     let spec = hound::WavSpec {
         channels: project.channels,
         sample_rate: project.sample_rate,
@@ -13,16 +13,18 @@ pub fn export_wav(project: &Project, path: &str) {
         sample_format: hound::SampleFormat::Int,
     };
 
-    let mut writer = hound::WavWriter::create(path, spec).unwrap();
+    let fail = |e: &dyn std::fmt::Display| format!("{}: {}", path, e);
+    let mut writer = hound::WavWriter::create(path, spec).map_err(|e| fail(&e))?;
 
     for seg in &project.segments {
         for &sample in &seg.samples {
-            let s = (sample * i16::MAX as f32) as i16;
-            writer.write_sample(s).unwrap();
+            let s = (sample.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+            writer.write_sample(s).map_err(|e| fail(&e))?;
         }
     }
 
-    writer.finalize().unwrap();
+    writer.finalize().map_err(|e| fail(&e))?;
+    Ok(())
 }
 
 // per-segment export
