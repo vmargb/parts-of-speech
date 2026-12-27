@@ -1002,6 +1002,7 @@ mod tests {
         let path = dir.join("pos_test_script.bin").to_string_lossy().to_string();
         rec.set_save_path(path.clone());
         rec.save_to_disk();
+        rec.flush_saves().unwrap(); // saving happens in the background
 
         let mut other = RecorderState::new(48000, 1);
         other.load_from_disk(path.clone()).unwrap();
@@ -1047,6 +1048,131 @@ mod tests {
         c.load_from_disk(cut.to_string_lossy().to_string()).unwrap();
         assert_eq!(c.get_segment_count(), 1);
         assert!(c.script.is_empty());
+    }
+
+    #[test]
+    fn test_needs_retry_toggle_undo_retake_and_persist() {
+        let mut rec = RecorderState::new(48000, 1);
+        for v in [1.0, 2.0, 3.0] { recorded(&mut rec, vec![v]); rec.save_state(); }
+
+        dispatch_command(&mut rec, Command::ToggleNeedsRetry(1));
+        assert!(rec.project.segments[1].needs_retry);
+        dispatch_command(&mut rec, Command::Undo);
+        assert!(!rec.project.segments[1].needs_retry);
+        dispatch_command(&mut rec, Command::Redo);
+        assert!(rec.project.segments[1].needs_retry);
+
+        assert_eq!(rec.next_flagged(None), Some(1));
+        assert_eq!(rec.next_flagged(Some(1)), Some(1)); // wraps back to the only one
+        assert_eq!(rec.flagged_count(), 1);
+
+        let path = std::env::temp_dir().join("pos_test_flag.bin").to_string_lossy().to_string();
+        rec.set_save_path(path.clone());
+        rec.save_to_disk();
+        rec.flush_saves().unwrap();
+        let mut loaded = RecorderState::new(48000, 1);
+        loaded.load_from_disk(path).unwrap();
+        assert!(loaded.project.segments[1].needs_retry);
+
+        // a rejected retake keeps the flag, an approved one clears it
+        rec.retry_segment(1);
+        rec.stop_recording();
+        rec.reject();
+        assert!(rec.project.segments[1].needs_retry);
+        rec.retry_segment(1);
+        assert!(!rec.toggle_needs_retry(0)); // not while recording
+        rec.stop_recording();
+        rec.approve();
+        assert!(!rec.project.segments[1].needs_retry);
+        assert_eq!(rec.next_flagged(None), None);
+
+        rec.insert_silence_after(0, 0.5);
+        assert!(!rec.toggle_needs_retry(1)); // not on silence
+        assert!(!rec.toggle_needs_retry(99));
+    }
+
+    #[test]
+    fn test_trim_and_silence_undo_one_step_and_autosave() {
+        let mut rec = RecorderState::new(10, 1);
+        let path = std::env::temp_dir().join("pos_test_order.bin").to_string_lossy().to_string();
+        rec.set_save_path(path.clone());
+        recorded(&mut rec, vec![1.0; 100]);
+        rec.save_state();
+
+        let lens = |r: &RecorderState| r.project.segments.iter().map(|s| s.samples.len()).collect::<Vec<_>>();
+        for cmd in [
+            Command::TrimStart(Some(0), 1.0),
+            Command::TrimEnd(Some(0), 1.0),
+            Command::InsertSilenceAfter(0, 1.0),
+            Command::ExpandSilence(1, 1.0),
+        ] {
+            let before = lens(&rec);
+            dispatch_command(&mut rec, cmd);
+            let after = lens(&rec);
+            assert_ne!(before, after);
+
+            // the file on disk already has the edit
+            rec.flush_saves().unwrap();
+            let mut disk = RecorderState::new(10, 1);
+            disk.load_from_disk(path.clone()).unwrap();
+            assert_eq!(lens(&disk), after);
+
+            // flag, then one undo removes only the flag
+            dispatch_command(&mut rec, Command::ToggleNeedsRetry(0));
+            dispatch_command(&mut rec, Command::Undo);
+            assert!(!rec.project.segments[0].needs_retry);
+            assert_eq!(lens(&rec), after);
+
+            // the next undo removes only the edit
+            dispatch_command(&mut rec, Command::Undo);
+            assert_eq!(lens(&rec), before);
+            dispatch_command(&mut rec, Command::Redo);
+            assert_eq!(lens(&rec), after);
+        }
+    }
+
+    #[test]
+    fn test_audio_is_shared_and_file_layout_unchanged() {
+        let mut rec = RecorderState::new(48000, 1);
+        recorded(&mut rec, vec![1.0, 2.0, 3.0]);
+        rec.save_state();
+        dispatch_command(&mut rec, Command::ToggleNeedsRetry(0));
+        // history snapshots point at the same buffer, not a copy
+        let live = &rec.project.segments[0].samples;
+        assert!(rec.history.iter().filter(|p| !p.segments.is_empty())
+            .all(|p| Arc::ptr_eq(&p.segments[0].samples, live)));
+
+        // Arc<Vec<f32>> is written byte for byte like Vec<f32>
+        let plain = (vec![1.0_f32, 2.0, 3.0], false, None::<String>, true);
+        assert_eq!(bincode::serialize(&rec.project.segments[0]).unwrap(),
+                   bincode::serialize(&plain).unwrap());
+    }
+
+    #[test]
+    fn test_background_save_keeps_latest_and_undo_redo_autosave() {
+        let path = std::env::temp_dir().join("pos_test_bg.bin").to_string_lossy().to_string();
+        let mut rec = RecorderState::new(48000, 1);
+        rec.set_save_path(path.clone());
+        recorded(&mut rec, vec![1.0; 1000]);
+        rec.save_state();
+        for _ in 0..21 { dispatch_command(&mut rec, Command::ToggleNeedsRetry(0)); }
+
+        let on_disk = |rec: &RecorderState| {
+            rec.flush_saves().unwrap();
+            let mut disk = RecorderState::new(48000, 1);
+            disk.load_from_disk(path.clone()).unwrap();
+            disk.project.segments[0].needs_retry
+        };
+        assert!(on_disk(&rec));
+        dispatch_command(&mut rec, Command::Undo);
+        assert!(!on_disk(&rec));
+        dispatch_command(&mut rec, Command::Redo);
+        assert!(on_disk(&rec));
+
+        rec.set_save_path("/no/such/dir/x.bin".to_string());
+        rec.save_to_disk();
+        assert!(rec.flush_saves().is_err());
+        assert!(rec.save_error().is_some());
     }
 
     // test the Command enum dispatch these are only
