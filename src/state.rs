@@ -1,4 +1,5 @@
 use serde::{Serialize, Deserialize};
+use std::sync::{mpsc, Arc, Mutex};
 
 // This module is the data model that holds audio
 // segments linearly. Nothing outside of this module
@@ -6,10 +7,15 @@ use serde::{Serialize, Deserialize};
 
 // ===== Data =====
 
+// audio is shared between the project, undo history, playback and the background saver,
+// so cloning a Segment or Project copies pointers, not audio. To edit, build a new
+// buffer or use Arc::make_mut (which copies only if someone else still holds it)
+pub type Samples = Arc<Vec<f32>>;
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Segment { // a single recording take
     // the actual audio numbers
-    pub samples: Vec<f32>, // raw audio data (32-bit float samples)
+    pub samples: Samples, // raw audio data (32-bit float samples)
     // if true, this segment was created as intentional silence (not a recording).
     // silence segments render differently in the GUI and support expansion (adding more
     // silence) in addition to trimming. Serialised so projects round-trip correctly.
@@ -51,7 +57,7 @@ impl From<ProjectV1> for Project {
     fn from(old: ProjectV1) -> Self {
         Project {
             segments: old.segments.into_iter()
-                .map(|s| Segment { samples: s.samples, is_silence: s.is_silence, label: None, needs_retry: false })
+                .map(|s| Segment { samples: Arc::new(s.samples), is_silence: s.is_silence, label: None, needs_retry: false })
                 .collect(),
             sample_rate: old.sample_rate,
             channels: old.channels,
@@ -73,7 +79,7 @@ impl From<ProjectV2> for Project {
     fn from(old: ProjectV2) -> Self {
         Project {
             segments: old.segments.into_iter()
-                .map(|s| Segment { samples: s.samples, is_silence: s.is_silence, label: s.label, needs_retry: false })
+                .map(|s| Segment { samples: Arc::new(s.samples), is_silence: s.is_silence, label: s.label, needs_retry: false })
                 .collect(),
             sample_rate: old.sample_rate,
             channels: old.channels,
@@ -159,7 +165,74 @@ pub enum Command {
     SaveProjectAs(String),
 }
 
+// *** background saving
+// Writing a long project takes seconds, so it happens on its own thread, from a
+// snapshot (cheap, the audio is shared) and without holding the recorder lock
+struct SaveJob { path: String, project: Project, script: ScriptBlob }
+
+enum SaveMsg {
+    Save(SaveJob),
+    Flush(mpsc::Sender<()>), // answered once everything queued before it is written
+}
+
+struct Saver {
+    tx: mpsc::Sender<SaveMsg>,
+    error: Arc<Mutex<Option<String>>>, // why the latest write failed, if it did
+}
+
+impl Saver {
+    fn new() -> Self {
+        let (tx, rx) = mpsc::channel::<SaveMsg>();
+        let error = Arc::new(Mutex::new(None));
+        let worker_error = error.clone();
+        std::thread::spawn(move || {
+            while let Ok(first) = rx.recv() {
+                let mut jobs: Vec<SaveJob> = Vec::new();
+                let mut waiting = Vec::new();
+                // take everything queued; only the newest snapshot per file needs writing
+                for msg in std::iter::once(first).chain(rx.try_iter()) {
+                    match msg {
+                        SaveMsg::Save(job) => {
+                            jobs.retain(|j| j.path != job.path);
+                            jobs.push(job);
+                        }
+                        SaveMsg::Flush(done) => waiting.push(done),
+                    }
+                }
+                for job in jobs {
+                    let result = write_project(&job.path, &job.project, &job.script)
+                        .map_err(|e| format!("{}: {}", job.path, e));
+                    if let Err(e) = &result { eprintln!("save failed: {}", e); }
+                    *worker_error.lock().unwrap() = result.err();
+                }
+                for done in waiting { let _ = done.send(()); }
+            }
+        });
+        Self { tx, error }
+    }
+}
+
+// header + bincode, streamed straight to the file so a long project isn't copied in RAM twice
+// does atomic file save so that a crash doesn't corrupt project save bin
+fn write_project(path: &str, project: &Project, script: &ScriptBlob) -> std::io::Result<()> {
+    use std::io::Write;
+    let tmp_path = format!("{}.tmp", path);
+    {
+        let mut w = std::io::BufWriter::new(std::fs::File::create(&tmp_path)?);
+        w.write_all(PROJECT_MAGIC)?;
+        bincode::serialize_into(&mut w, project)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+        bincode::serialize_into(&mut w, script)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+        w.flush()?;
+        w.get_ref().sync_all()?;
+    }
+    std::fs::rename(tmp_path, path)?;
+    Ok(())
+}
+
 pub struct RecorderState {
+    saver: Saver,
     pub state: AppState,
     pub current: Option<Segment>, // current chunk being recorded/reviewed
     pub project: Project, // all chunks
@@ -193,6 +266,7 @@ impl RecorderState { // master struct
         };
 
         Self {
+            saver: Saver::new(),
             state: AppState::Idle,
             current: None,
             is_insertion: false,
@@ -218,7 +292,7 @@ impl RecorderState { // master struct
     }
 
     // *** Project History
-    // save current project state to history (call BEFORE modifying)
+    // save current project state to history and auto-save (call AFTER modifying)
     fn save_state(&mut self) {
         // truncate history beyond current index (discard redo branch)
         // check if history is non-empty before subtracting to prevent usize underflow
@@ -241,30 +315,29 @@ impl RecorderState { // master struct
         self.save_to_disk(); // trigger auto-save to disk
     }
 
+    // queue a snapshot for the background saver; returns immediately
     pub fn save_to_disk(&self) {
         if let Some(path) = &self.save_path {
-            let _ = self.write_project(path);
+            let _ = self.saver.tx.send(SaveMsg::Save(SaveJob {
+                path: path.clone(),
+                project: self.project.clone(),
+                script: ScriptBlob { text: self.script.clone(), block: self.script_block as u32 },
+            }));
         }
     }
 
-    // header + bincode, streamed straight to the file so a long project isn't copied in RAM twice
-    // now does atomic file save so that a crash doesn't corrupt project save bin
-    fn write_project(&self, path: &str) -> std::io::Result<()> {
-        use std::io::Write;
-        let tmp_path = format!("{}.tmp", path);
-        {
-            let mut w = std::io::BufWriter::new(std::fs::File::create(&tmp_path)?);
-            w.write_all(PROJECT_MAGIC)?;
-            bincode::serialize_into(&mut w, &self.project)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-            let blob = ScriptBlob { text: self.script.clone(), block: self.script_block as u32 };
-            bincode::serialize_into(&mut w, &blob)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-            w.flush()?;
-            w.get_ref().sync_all()?;
+    // wait until every queued save is on disk. Call before quitting or reading the file
+    pub fn flush_saves(&self) -> Result<(), String> {
+        let (done_tx, done_rx) = mpsc::channel();
+        if self.saver.tx.send(SaveMsg::Flush(done_tx)).is_err() || done_rx.recv().is_err() {
+            return Err("the background saver stopped".to_string());
         }
-        std::fs::rename(tmp_path, path)?;
-        Ok(())
+        self.save_error().map_or(Ok(()), Err)
+    }
+
+    // set when the latest background save failed
+    pub fn save_error(&self) -> Option<String> {
+        self.saver.error.lock().unwrap().clone()
     }
 
     fn decode_project(data: &[u8]) -> Result<(Project, ScriptBlob), Box<dyn std::error::Error>> {
@@ -289,6 +362,7 @@ impl RecorderState { // master struct
     }
 
     pub fn load_from_disk(&mut self, path: String) -> Result<(), Box<dyn std::error::Error>> {
+        let _ = self.flush_saves(); // a queued save could be for this very file
         let data = std::fs::read(&path)?;
         let (project, script) = Self::decode_project(&data)?;
         
@@ -332,6 +406,7 @@ impl RecorderState { // master struct
         if self.history_index > 0 {
             self.history_index -= 1;
             self.project = self.history[self.history_index].clone();
+            self.save_to_disk();
             return true;
         }
 
@@ -352,6 +427,7 @@ impl RecorderState { // master struct
         if self.history_index < self.history.len() - 1 {
             self.history_index += 1;
             self.project = self.history[self.history_index].clone();
+            self.save_to_disk();
             return true;
         }
 
@@ -384,7 +460,7 @@ impl RecorderState { // master struct
     pub fn start_recording(&mut self) {
         self.state = AppState::Recording;
         self.is_insertion = false; // append not insert
-        self.current = Some(Segment { samples: Vec::new(), is_silence: false, label: None, needs_retry: false });
+        self.current = Some(Segment { samples: Samples::default(), is_silence: false, label: None, needs_retry: false });
         self.project.editing_index = None; // None: segment at end default
         // starting a new take invalidates old undo history for the previous take
         self.previous_current = None;
@@ -440,7 +516,7 @@ impl RecorderState { // master struct
     pub fn retry_current_take(&mut self) {
         if self.state == AppState::Reviewing {
             // Create a new empty segment for the retry
-            self.current = Some(Segment { samples: Vec::new(), is_silence: false, label: None, needs_retry: false });
+            self.current = Some(Segment { samples: Samples::default(), is_silence: false, label: None, needs_retry: false });
             // Switch back to recording from Idle
             self.state = AppState::Recording; // automatically starts recording
             // IMPORTANT: We do NOT reset editing_index or is_insertion here.
@@ -456,7 +532,7 @@ impl RecorderState { // master struct
         
         self.project.editing_index = Some(index);
         self.is_insertion = false; // overwriting
-        self.current = Some(Segment { samples: Vec::new(), is_silence: false, label: None, needs_retry: false });
+        self.current = Some(Segment { samples: Samples::default(), is_silence: false, label: None, needs_retry: false });
         self.state = AppState::Recording;
         true
     }
@@ -467,7 +543,7 @@ impl RecorderState { // master struct
         
         self.project.editing_index = Some(after_index + 1); // index after
         self.is_insertion = true; // inserting
-        self.current = Some(Segment { samples: Vec::new(), is_silence: false, label: None, needs_retry: false });
+        self.current = Some(Segment { samples: Samples::default(), is_silence: false, label: None, needs_retry: false });
         self.state = AppState::Recording;
         true
     }
@@ -483,7 +559,7 @@ impl RecorderState { // master struct
     pub fn make_silence(seconds: f32, sample_rate: u32) -> Segment {
         let count = (seconds * sample_rate as f32) as usize;
         Segment {
-            samples: vec![0.0; count],
+            samples: Arc::new(vec![0.0; count]),
             is_silence: true,
             label: None,
             needs_retry: false,
@@ -507,7 +583,8 @@ impl RecorderState { // master struct
         let seg = &mut self.project.segments[index];
         if !seg.is_silence { return false; }
         let extra = (extra_seconds * sr as f32) as usize;
-        seg.samples.extend(vec![0.0_f32; extra]);
+        let new_len = seg.samples.len() + extra;
+        Arc::make_mut(&mut seg.samples).resize(new_len, 0.0);
         true
     }
 
@@ -569,22 +646,22 @@ impl RecorderState { // master struct
                 self.push_current_backup(); // save backup
                 if let Some(ref mut seg) = self.current {
                     if samples_to_trim >= seg.samples.len() {
-                        seg.samples.clear(); // Trim all if requested >= length
+                        seg.samples = Samples::default(); // Trim all if requested >= length
                     } else {
-                        seg.samples.drain(0..samples_to_trim);
+                        seg.samples = Arc::new(seg.samples[samples_to_trim..].to_vec());
                     }
                     return true;
                 }
             }
             Some(idx) => {
-                self.save_state(); // save backup (not current segment so save state)
                 if idx < self.project.segments.len() {
                     let seg = &mut self.project.segments[idx];
                     if samples_to_trim >= seg.samples.len() {
-                        seg.samples.clear();
+                        seg.samples = Samples::default();
                     } else {
-                        seg.samples.drain(0..samples_to_trim);
+                        seg.samples = Arc::new(seg.samples[samples_to_trim..].to_vec());
                     }
+                    self.save_state();
                     return true;
                 }
             }
@@ -604,25 +681,25 @@ impl RecorderState { // master struct
                 self.push_current_backup(); // save backup
                 if let Some(ref mut seg) = self.current {
                     if samples_to_trim >= seg.samples.len() {
-                        seg.samples.clear();
+                        seg.samples = Samples::default();
                     } else {
                         let new_len = seg.samples.len() - samples_to_trim;
-                        seg.samples.truncate(new_len);
+                        seg.samples = Arc::new(seg.samples[..new_len].to_vec());
                     }
                     return true;
                 }
             }
             Some(idx) => {
                 // Trim committed segment in project
-                self.save_state(); // save backup
                 if idx < self.project.segments.len() {
                     let seg = &mut self.project.segments[idx];
                     if samples_to_trim >= seg.samples.len() {
-                        seg.samples.clear();
+                        seg.samples = Samples::default();
                     } else {
                         let new_len = seg.samples.len() - samples_to_trim;
-                        seg.samples.truncate(new_len);
+                        seg.samples = Arc::new(seg.samples[..new_len].to_vec());
                     }
+                    self.save_state();
                     return true;
                 }
             }
@@ -670,7 +747,7 @@ mod tests {
 
     fn simulate_recording(recorder: &mut RecorderState, data: Vec<f32>) {
         if let Some(ref mut seg) = recorder.current {
-            seg.samples.extend(data);
+            Arc::make_mut(&mut seg.samples).extend(data);
         }
     }
 
@@ -692,7 +769,7 @@ mod tests {
 
         rec.delete_segment(0);
         assert_eq!(rec.get_segment_count(), 1);
-        assert_eq!(rec.project.segments[0].samples, vec![4.0, 5.0]);
+        assert_eq!(*rec.project.segments[0].samples, vec![4.0, 5.0]);
     }
 
     #[test]
@@ -709,7 +786,7 @@ mod tests {
         rec.stop_recording();
         rec.approve();
 
-        assert_eq!(rec.project.segments[0].samples, vec![9.9]);
+        assert_eq!(*rec.project.segments[0].samples, vec![9.9]);
         assert_eq!(rec.get_segment_count(), 1);
     }
 
@@ -728,8 +805,8 @@ mod tests {
         rec.approve();
 
         assert_eq!(rec.get_segment_count(), 2);
-        assert_eq!(rec.project.segments[0].samples, vec![1.0]);
-        assert_eq!(rec.project.segments[1].samples, vec![2.0]);
+        assert_eq!(*rec.project.segments[0].samples, vec![1.0]);
+        assert_eq!(*rec.project.segments[1].samples, vec![2.0]);
     }
 
     #[test]
@@ -818,7 +895,7 @@ mod tests {
         simulate_recording(&mut rec, vec![9.0]);
         rec.stop_recording();
         rec.approve();
-        assert_eq!(rec.project.segments[1].samples, vec![9.0]);
+        assert_eq!(*rec.project.segments[1].samples, vec![9.0]);
         assert_eq!(rec.project.segments[1].label.as_deref(), Some("Chapter 1"));
 
         rec.delete_segment(0); // label moves with its segment
@@ -857,11 +934,11 @@ mod tests {
             dispatch_command(&mut rec, Command::Approve);
         }
         dispatch_command(&mut rec, Command::MoveSegment(0, 1));
-        assert_eq!(rec.project.segments[0].samples, vec![2.0]);
+        assert_eq!(*rec.project.segments[0].samples, vec![2.0]);
         dispatch_command(&mut rec, Command::Undo);
-        assert_eq!(rec.project.segments[0].samples, vec![1.0]);
+        assert_eq!(*rec.project.segments[0].samples, vec![1.0]);
         dispatch_command(&mut rec, Command::Redo);
-        assert_eq!(rec.project.segments[0].samples, vec![2.0]);
+        assert_eq!(*rec.project.segments[0].samples, vec![2.0]);
     }
 
     #[test]
@@ -890,10 +967,11 @@ mod tests {
         let new_path = dir.join("pos_test_new.bin").to_string_lossy().to_string();
         rec.set_save_path(new_path.clone());
         rec.save_to_disk();
+        rec.flush_saves().unwrap();
         let mut loaded = RecorderState::new(48000, 1);
         loaded.load_from_disk(new_path).unwrap();
         assert_eq!(loaded.project.segments[0].label.as_deref(), Some("Take 2"));
-        assert_eq!(loaded.project.segments[0].samples, vec![0.25, 0.5]);
+        assert_eq!(*loaded.project.segments[0].samples, vec![0.25, 0.5]);
 
         // a file written by the previous version (no header, no label) still opens
         let old = ProjectV1 {
@@ -930,7 +1008,7 @@ mod tests {
         assert_eq!(other.script, "# Intro\n\nHello **world**.");
         assert_eq!(other.script_block, 1);
         assert_eq!(other.script_gen, 1);
-        assert_eq!(other.project.segments[0].samples, vec![0.1, 0.2]);
+        assert_eq!(*other.project.segments[0].samples, vec![0.1, 0.2]);
 
         // a v2 file (project only, no script) still opens with an empty script
         let v2 = dir.join("pos_test_v2.bin");
@@ -1003,8 +1081,8 @@ pub fn dispatch_command(rec: &mut RecorderState, cmd: Command) {
         Command::DeleteSegment(i)         => { rec.delete_segment(i); rec.save_state(); }
         Command::TrimStart(idx, secs)     => { rec.trim_start(idx, secs); } // saved in prev_current
         Command::TrimEnd(idx, secs)       => { rec.trim_end(idx, secs); }
-        Command::InsertSilenceAfter(i, s) => { rec.save_state(); rec.insert_silence_after(i, s); }
-        Command::ExpandSilence(i, s)      => { rec.save_state(); rec.expand_silence(i, s); }
+        Command::InsertSilenceAfter(i, s) => { if rec.insert_silence_after(i, s) { rec.save_state(); } }
+        Command::ExpandSilence(i, s)      => { if rec.expand_silence(i, s) { rec.save_state(); } }
         Command::MoveSegment(from, to)    => {
             if rec.move_segment(from, to) { rec.save_state(); }
             else { eprintln!("[move] rejected {} -> {} (segments: {}, idle: {})",
