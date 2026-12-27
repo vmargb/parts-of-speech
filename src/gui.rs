@@ -1421,10 +1421,47 @@ impl RecorderApp {
                 }
             }
 
+            if footer_btn(ui, "EXPORT SEGMENTS", can_export, 140.0) {
+                // pick a parent folder, then write into "<project> - segments" inside it
+                let mut dialog = rfd::FileDialog::new().set_title("Export each segment as its own WAV into...");
+                let start_dir = self.settings.default_export_dir.clone()
+                    .or_else(|| {
+                        current_save_path.as_ref().and_then(|p| {
+                            std::path::Path::new(p).parent()
+                                .map(|d| d.to_string_lossy().to_string())
+                        })
+                    });
+                if let Some(dir) = start_dir {
+                    dialog = dialog.set_directory(dir);
+                }
+                if let Some(parent) = dialog.pick_folder() {
+                    let stem = current_save_path.as_ref()
+                        .and_then(|p| std::path::Path::new(p).file_stem())
+                        .map(|s| s.to_string_lossy().to_string())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "project".to_string());
+                    let dir = parent.join(format!("{} - segments", stem));
+                    self.handle_command(Command::ExportSegments(dir.to_string_lossy().to_string()));
+                    ctx.request_repaint();
+                }
+            }
+
             ui.add_space(4.0);
-            ui.label(RichText::new("? for keybindings")
-                .font(FontId::monospace(8.0))
-                .color(Color32::from_rgba_unmultiplied(p.text.r(), p.text.g(), p.text.b(), 28)));
+            // result of the last segment export (fades out after a few seconds)
+            let status = self.export_status.borrow().clone();
+            match status {
+                Some((msg, is_err, until)) if self.frame_time < until => {
+                    ui.label(RichText::new(format!("{} {}", if is_err { "✕" } else { "✔" }, msg))
+                        .font(FontId::monospace(9.0))
+                        .color(if is_err { p.rec } else { p.play }));
+                    ctx.request_repaint_after(std::time::Duration::from_millis(500));
+                }
+                _ => {
+                    ui.label(RichText::new("? for keybindings")
+                        .font(FontId::monospace(8.0))
+                        .color(Color32::from_rgba_unmultiplied(p.text.r(), p.text.g(), p.text.b(), 28)));
+                }
+            }
         });
     }
 

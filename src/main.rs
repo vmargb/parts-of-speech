@@ -129,6 +129,8 @@ pub struct RecorderApp {
     pub rename_focus_pending:    bool,
     pub show_keybindings:  bool,
     pub show_settings:     bool,
+    // result of the last per-segment export, shown in the footer until it expires
+    pub export_status: RefCell<Option<(String, bool, f64)>>, // (message, is_error, expires at)
     pub show_close_confirm: bool, // "unsaved work, really quit?" dialog
     pub allow_close:       bool,  // set once the person has confirmed, lets the window close
     pub theme:             themes::ThemeKind,
@@ -192,6 +194,7 @@ impl RecorderApp {
             rename_focus_pending:    false,
             show_keybindings:  false,
             show_settings:     false,
+            export_status:     RefCell::new(None),
             show_close_confirm: false,
             allow_close:       false,
             theme,
@@ -450,6 +453,23 @@ impl RecorderApp {
                 println!("Exported to {}", path);
             }
 
+            Command::ExportSegments(dir) => {
+                let rec = self.recorder.lock().unwrap();
+                let result = export::export_segments(&rec.project, std::path::Path::new(&dir));
+                drop(rec);
+                let (msg, is_err) = match result {
+                    Ok(r) => {
+                        let mut m = format!("exported {} segment{} to {}",
+                            r.written, if r.written == 1 { "" } else { "s" }, r.dir.display());
+                        if r.skipped_empty > 0 { m.push_str(&format!(" ({} empty skipped)", r.skipped_empty)); }
+                        (m, false)
+                    }
+                    Err(e) => (format!("segment export failed: {}", e), true),
+                };
+                println!("{}", msg);
+                *self.export_status.borrow_mut() = Some((msg, is_err, self.frame_time + 8.0));
+            }
+
             Command::SaveProjectAs(path) => {
                 let mut rec = self.recorder.lock().unwrap();
                 rec.set_save_path(path.clone()); // Remember where we saved it
@@ -675,6 +695,7 @@ fn run_cli() {
             println!("  {}  {} #n [text]  (name a segment, no text clears it)", "LABEL:".dimmed(), "label".yellow());
             println!("  {}  {} #n up|down|#m  (reorder segments)", "MOVE:".dimmed(), "move".yellow());
             println!("  {}  {} [secs|off]  (cue the audio before a take)", "PRE-ROLL:".dimmed(), "preroll".yellow());
+            println!("  {}  {}  (one WAV per segment into ./segments)", "SPLIT:".dimmed(), "es".yellow());
             println!("  {}  {}", "EXIT:".dimmed(), "e (export) | quit".red());
             println!("{}", "-".repeat(60).cyan());
         }
@@ -936,6 +957,9 @@ fn run_cli() {
                     println!();
                 }
                 clear = false;
+            }
+            "es" => {
+                app.handle_command(Command::ExportSegments("segments".into()));
             }
             "e" => {
                 println!("{} Exporting to output.wav...", "✔".green());

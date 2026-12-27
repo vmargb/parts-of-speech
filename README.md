@@ -124,6 +124,7 @@ consider implementing it in a future update.
 | `label <n> [text]`| Label       | Name segment n (e.g. `label 3 Chapter 1`); no text clears it. |
 | `q`              | List         | List all segments (with their labels).            |
 | `e`              | Export       | Export all confirmed segments and exit.           |
+| `es`             | Export split | Export every segment as its own numbered WAV into `./segments` (keeps running). |
 
 
 ### Workflow

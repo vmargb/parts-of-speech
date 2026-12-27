@@ -126,6 +126,7 @@ pub enum Command {
     Undo,
     Redo,
     Export(Option<String>), // None = use auto-path, Some = use explicit path
+    ExportSegments(String), // one WAV per segment, written into this folder (handled in main.rs)
     LoadProject(String),
     SaveProjectAs(String),
 }
@@ -716,6 +717,176 @@ mod tests {
         assert!(seg.is_silence);
         assert_eq!(seg.samples.len(), 88200);
         assert!(seg.samples.iter().all(|&s| s == 0.0));
+    }
+
+    fn recorded(rec: &mut RecorderState, v: Vec<f32>) {
+        rec.start_recording();
+        simulate_recording(rec, v);
+        rec.stop_recording();
+        rec.approve();
+    }
+
+    #[test]
+    fn test_rename_trims_clears_and_validates() {
+        let mut rec = RecorderState::new(48000, 1);
+        recorded(&mut rec, vec![1.0]);
+
+        assert!(rec.rename_segment(0, Some("  Intro  ".into())));
+        assert_eq!(rec.project.segments[0].label.as_deref(), Some("Intro"));
+        assert!(!rec.rename_segment(0, Some("Intro".into()))); // unchanged -> no-op
+        assert!(!rec.rename_segment(5, Some("x".into())));     // out of range
+        assert!(rec.rename_segment(0, Some("   ".into())));    // blank clears
+        assert!(rec.project.segments[0].label.is_none());
+
+        rec.rename_segment(0, Some("é".repeat(200)));
+        assert_eq!(rec.project.segments[0].label.as_ref().unwrap().chars().count(), MAX_LABEL_CHARS);
+    }
+
+    #[test]
+    fn test_label_survives_retry_and_delete_shift() {
+        let mut rec = RecorderState::new(48000, 1);
+        recorded(&mut rec, vec![1.0]);
+        recorded(&mut rec, vec![2.0]);
+        rec.rename_segment(1, Some("Chapter 1".into()));
+
+        rec.retry_segment(1);
+        simulate_recording(&mut rec, vec![9.0]);
+        rec.stop_recording();
+        rec.approve();
+        assert_eq!(rec.project.segments[1].samples, vec![9.0]);
+        assert_eq!(rec.project.segments[1].label.as_deref(), Some("Chapter 1"));
+
+        rec.delete_segment(0); // label moves with its segment
+        assert_eq!(rec.project.segments[0].label.as_deref(), Some("Chapter 1"));
+    }
+
+    #[test]
+    fn test_move_segment() {
+        let mut rec = RecorderState::new(48000, 1);
+        for v in [1.0, 2.0, 3.0, 4.0] { recorded(&mut rec, vec![v]); }
+        rec.rename_segment(0, Some("A".into()));
+        let order = |r: &RecorderState| r.project.segments.iter().map(|s| s.samples[0]).collect::<Vec<_>>();
+
+        assert!(rec.move_segment(0, 1));                       // down one: swap with neighbour
+        assert_eq!(order(&rec), vec![2.0, 1.0, 3.0, 4.0]);
+        assert_eq!(rec.project.segments[1].label.as_deref(), Some("A")); // label travels
+        assert!(rec.move_segment(1, 3));                       // jump to the end
+        assert_eq!(order(&rec), vec![2.0, 3.0, 4.0, 1.0]);
+        assert!(rec.move_segment(3, 0));                       // and back to the front
+        assert_eq!(order(&rec), vec![1.0, 2.0, 3.0, 4.0]);
+
+        assert!(!rec.move_segment(2, 2));                      // same spot
+        assert!(!rec.move_segment(0, 4));                      // past the end
+        assert!(!rec.move_segment(9, 0));
+        rec.start_recording();
+        assert!(!rec.move_segment(0, 1));                      // not while recording
+    }
+
+    #[test]
+    fn test_move_is_undoable() {
+        let mut rec = RecorderState::new(48000, 1);
+        for v in [1.0, 2.0] {
+            dispatch_command(&mut rec, Command::StartRecording);
+            simulate_recording(&mut rec, vec![v]);
+            dispatch_command(&mut rec, Command::StopRecording);
+            dispatch_command(&mut rec, Command::Approve);
+        }
+        dispatch_command(&mut rec, Command::MoveSegment(0, 1));
+        assert_eq!(rec.project.segments[0].samples, vec![2.0]);
+        dispatch_command(&mut rec, Command::Undo);
+        assert_eq!(rec.project.segments[0].samples, vec![1.0]);
+        dispatch_command(&mut rec, Command::Redo);
+        assert_eq!(rec.project.segments[0].samples, vec![2.0]);
+    }
+
+    #[test]
+    fn test_rename_is_undoable() {
+        let mut rec = RecorderState::new(48000, 1);
+        dispatch_command(&mut rec, Command::StartRecording);
+        simulate_recording(&mut rec, vec![1.0]);
+        dispatch_command(&mut rec, Command::StopRecording);
+        dispatch_command(&mut rec, Command::Approve);
+        dispatch_command(&mut rec, Command::RenameSegment(0, Some("Intro".into())));
+        assert_eq!(rec.project.segments[0].label.as_deref(), Some("Intro"));
+        dispatch_command(&mut rec, Command::Undo);
+        assert!(rec.project.segments[0].label.is_none());
+        dispatch_command(&mut rec, Command::Redo);
+        assert_eq!(rec.project.segments[0].label.as_deref(), Some("Intro"));
+    }
+
+    #[test]
+    fn test_save_load_roundtrip_and_legacy_files() {
+        let dir = std::env::temp_dir();
+
+        // new format keeps labels
+        let mut rec = RecorderState::new(48000, 1);
+        recorded(&mut rec, vec![0.25, 0.5]);
+        rec.rename_segment(0, Some("Take 2".into()));
+        let new_path = dir.join("pos_test_new.bin").to_string_lossy().to_string();
+        rec.set_save_path(new_path.clone());
+        rec.save_to_disk();
+        let mut loaded = RecorderState::new(48000, 1);
+        loaded.load_from_disk(new_path).unwrap();
+        assert_eq!(loaded.project.segments[0].label.as_deref(), Some("Take 2"));
+        assert_eq!(loaded.project.segments[0].samples, vec![0.25, 0.5]);
+
+        // a file written by the previous version (no header, no label) still opens
+        let old = ProjectV1 {
+            segments: vec![
+                SegmentV1 { samples: vec![1.0; 10], is_silence: false },
+                SegmentV1 { samples: vec![0.0; 5], is_silence: true },
+            ],
+            sample_rate: 44100, channels: 1, editing_index: None,
+        };
+        let old_path = dir.join("pos_test_old.bin").to_string_lossy().to_string();
+        std::fs::write(&old_path, bincode::serialize(&old).unwrap()).unwrap();
+        let mut loaded = RecorderState::new(48000, 1);
+        loaded.load_from_disk(old_path).unwrap();
+        assert_eq!(loaded.get_segment_count(), 2);
+        assert_eq!(loaded.project.sample_rate, 44100);
+        assert!(loaded.project.segments[1].is_silence);
+        assert!(loaded.project.segments.iter().all(|s| s.label.is_none()));
+        assert!(loaded.script.is_empty());
+    }
+
+    #[test]
+    fn test_script_travels_with_project() {
+        let dir = std::env::temp_dir();
+        let mut rec = RecorderState::new(48000, 1);
+        recorded(&mut rec, vec![0.1, 0.2]);
+        rec.script = "# Intro\n\nHello **world**.".to_string();
+        rec.script_block = 1;
+        let path = dir.join("pos_test_script.bin").to_string_lossy().to_string();
+        rec.set_save_path(path.clone());
+        rec.save_to_disk();
+
+        let mut other = RecorderState::new(48000, 1);
+        other.load_from_disk(path.clone()).unwrap();
+        assert_eq!(other.script, "# Intro\n\nHello **world**.");
+        assert_eq!(other.script_block, 1);
+        assert_eq!(other.script_gen, 1);
+        assert_eq!(other.project.segments[0].samples, vec![0.1, 0.2]);
+
+        // a v2 file (project only, no script) still opens with an empty script
+        let v2 = dir.join("pos_test_v2.bin");
+        let mut bytes = PROJECT_MAGIC_V2.to_vec();
+        bytes.extend(bincode::serialize(&rec.project).unwrap());
+        std::fs::write(&v2, bytes).unwrap();
+        let mut old = RecorderState::new(48000, 1);
+        old.script = "stale".into();
+        old.load_from_disk(v2.to_string_lossy().to_string()).unwrap();
+        assert_eq!(old.get_segment_count(), 1);
+        assert!(old.script.is_empty());
+
+        // a v3 file whose script bytes are cut off still gives the audio back
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.truncate(bytes.len() - 6);
+        let cut = dir.join("pos_test_cut.bin");
+        std::fs::write(&cut, bytes).unwrap();
+        let mut c = RecorderState::new(48000, 1);
+        c.load_from_disk(cut.to_string_lossy().to_string()).unwrap();
+        assert_eq!(c.get_segment_count(), 1);
+        assert!(c.script.is_empty());
     }
 
     // test the Command enum dispatch these are only
