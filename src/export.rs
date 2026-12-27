@@ -17,7 +17,7 @@ pub fn export_wav(project: &Project, path: &str) -> Result<(), String> {
     let mut writer = hound::WavWriter::create(path, spec).map_err(|e| fail(&e))?;
 
     for seg in &project.segments {
-        for &sample in &seg.samples {
+        for &sample in seg.samples.iter() {
             let s = (sample.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
             writer.write_sample(s).map_err(|e| fail(&e))?;
         }
@@ -83,7 +83,7 @@ pub fn export_segments(project: &Project, dir: &Path) -> Result<SegmentExport, S
         let fail = |e: &dyn std::fmt::Display| format!("{}: {}", path.display(), e);
 
         let mut writer = hound::WavWriter::create(&path, spec).map_err(|e| fail(&e))?;
-        for &sample in &seg.samples {
+        for &sample in seg.samples.iter() {
             let s = (sample.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
             writer.write_sample(s).map_err(|e| fail(&e))?;
         }

@@ -127,6 +127,8 @@ pub struct RecorderApp {
     pub rename_idx:              Option<usize>, // inline segment renaming
     pub rename_buf:              String,
     pub rename_focus_pending:    bool,
+    // row to scroll into view on the next draw (jump to next flagged)
+    pub scroll_to_segment:       Option<usize>,
     pub show_keybindings:  bool,
     pub show_settings:     bool,
     // result of the last per-segment export, shown in the footer until it expires
@@ -195,6 +197,7 @@ impl RecorderApp {
             rename_idx:              None,
             rename_buf:              String::new(),
             rename_focus_pending:    false,
+            scroll_to_segment:       None,
             show_keybindings:  false,
             show_settings:     false,
             export_status:     RefCell::new(None),
@@ -272,9 +275,9 @@ impl RecorderApp {
             } else {
                 seg.samples.len()
             };
-            let preview_samples = seg.samples[start..end].to_vec();
+            let preview_samples = Arc::new(seg.samples[start..end].to_vec());
             if preview_samples.is_empty() { return; }
-            let preview_seg = Segment { samples: preview_samples, is_silence: false, label: None };
+            let preview_seg = Segment { samples: preview_samples, is_silence: false, label: None, needs_retry: false };
             drop(rec);
             self.stop_playback.store(false, Ordering::Relaxed);
             self.handle_playback_result(play_segment_async(preview_seg, sr, self.recorder.clone(),
@@ -327,7 +330,7 @@ impl RecorderApp {
         self.stop_playback.store(false, Ordering::Relaxed);
         let recorder = self.recorder.clone();
         self.handle_playback_result(play_segment_async(
-            Segment { samples: cue, is_silence: false, label: None },
+            Segment { samples: Arc::new(cue), is_silence: false, label: None, needs_retry: false },
             sample_rate,
             self.recorder.clone(),
             self.stop_playback.clone(),
@@ -467,10 +470,12 @@ impl RecorderApp {
                 // Use the provided path, or fallback to output.wav
                 let path = custom_path.unwrap_or_else(|| "output.wav".into());
                 let result = export::export_wav(&rec.project, &path);
+                let flagged = rec.flagged_count();
                 drop(rec);
                 match result {
                     Ok(()) => {
-                        let message = format!("Exported to {}", path);
+                        let mut message = format!("Exported to {}", path);
+                        if flagged > 0 { message.push_str(&format!(" - warning: {} still flagged for retry", flagged)); }
                         println!("{}", message);
                         *self.export_status.borrow_mut() =
                             Some((message, false, self.frame_time + 8.0));
@@ -487,12 +492,14 @@ impl RecorderApp {
             Command::ExportSegments(dir) => {
                 let rec = self.recorder.lock().unwrap();
                 let result = export::export_segments(&rec.project, std::path::Path::new(&dir));
+                let flagged = rec.flagged_count();
                 drop(rec);
                 let (msg, is_err) = match result {
                     Ok(r) => {
                         let mut m = format!("exported {} segment{} to {}",
                             r.written, if r.written == 1 { "" } else { "s" }, r.dir.display());
                         if r.skipped_empty > 0 { m.push_str(&format!(" ({} empty skipped)", r.skipped_empty)); }
+                        if flagged > 0 { m.push_str(&format!(" - warning: {} still flagged for retry", flagged)); }
                         (m, false)
                     }
                     Err(e) => (format!("segment export failed: {}", e), true),
@@ -505,7 +512,11 @@ impl RecorderApp {
                 let mut rec = self.recorder.lock().unwrap();
                 rec.set_save_path(path.clone()); // Remember where we saved it
                 rec.save_to_disk();
-                println!("Project saved to {}", path);
+                // an explicit save waits, so the result can be reported
+                match rec.flush_saves() {
+                    Ok(()) => println!("Project saved to {}", path),
+                    Err(e) => eprintln!("Failed to save project: {}", e),
+                }
             }
 
             Command::LoadProject(path) => {
@@ -534,6 +545,14 @@ impl RecorderApp {
             }
 
         }
+    }
+}
+
+impl RecorderApp {
+    // wait for the background saver before the process exits
+    pub fn finish_saving(&self) {
+        let rec = self.recorder.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(e) = rec.flush_saves() { eprintln!("Failed to save project: {}", e); }
     }
 }
 
@@ -615,7 +634,7 @@ impl RecorderApp {
                     None
                 };
 
-                let seg_updates: Vec<(usize, usize, Vec<f32>)> = rec.project.segments
+                let seg_updates: Vec<(usize, usize, state::Samples)> = rec.project.segments
                     .iter()
                     .enumerate()
                     .filter_map(|(idx, seg)| {
@@ -1011,6 +1030,7 @@ fn run_cli() {
             _ => println!("  {} Unknown command.", "×".red()),
         }
     }
+    app.finish_saving();
 }
 
 fn main() {
